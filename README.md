@@ -172,13 +172,28 @@ Nine of the ten preregistered bars passed. The one that missed is run-to-run spr
 
 ### Eval v3: multi-hop structural biology & tool-surface ablation
 
-v1 and v2 compared `proteinground` against closed-book memory on 1-hop lookups and saturated at 100% for the tools arm. Eval v3 ([`evals/v3/PREREG.md`](evals/v3/PREREG.md), frozen before any paid run) tests two harder questions:
+v1 and v2 compared `proteinground` against closed-book memory on 1-hop lookups and saturated at 100% for the tools arm. Eval v3 ([`evals/v3/PREREG.md`](evals/v3/PREREG.md), frozen before any paid run) tests two harder questions across **60 items** (45 answerable, 15 planted structural traps; 60/60 `check-gold` verified offline against `evals/v3/snapshot/`):
 
 - **Does `proteinground`'s tool surface beat a thin raw-API wrapper over the exact same databases?** `--arm naive_tools` exposes raw JSON passthroughs (`uniprot_fetch`, `uniprot_search`, `rcsb_fetch_entry`, `rcsb_graphql`, `rcsb_search`, `alphafold_fetch`, `fetch_json_url`) backed by the same `Fetcher` and snapshot, isolating tool design from data access.
-- **Do the tools hold up on multi-hop workflows and structural traps?** 60 items (45 answerable, 15 planted false premises; 60/60 `check-gold` verified offline against `evals/v3/snapshot/`):
-  - **Multi-hop chains (20 items):** gene + organism → live RCSB X-ray drug-bound search (`search_structures`), UniProt active-site/PTM feature → PDB author numbering, and UniProt domain spans → AlphaFold inter-domain PAE (`get_alphafold_summary`).
-  - **Structural traps (answerable + planted twins):** DNA/RNA chains queried as proteins (`4OO8`, `1BNA`), phosphorylated residues hidden by canonicalized sequences (`1ATP` `TPO`/`SEP`, `1QMZ` `TPO`, `1IR3` `PTR`), asymmetric units that differ from biological assemblies (`1IEP`, `2HYY`, `1HHO`, `6LU7`), branched oligosaccharide glycans (`6VXX`, `1HZH`, `6VYB`), batch range audits for oncogenic mutations and unmodelled loops (`3OG7` V600E, `6OIM` G12C, `4I22` T790M), absent drug complexes (HTTP 204), and high-pLDDT domains with unpredicted relative placement (`PAE > 20 Å`).
-- **Multi-provider runner:** `--provider auto|anthropic|openai|gemini` runs any arm across Anthropic, OpenAI, or Google Gemini models (`uv sync --extra eval-all`).
+- **Do the tools hold up on multi-hop workflows and structural traps?** Gene + taxon → live RCSB drug-bound search (`search_structures`), UniProt active-site/PTM → PDB author numbering, UniProt domains → AlphaFold inter-domain PAE (`get_alphafold_summary`), DNA/RNA chains queried as proteins (`4OO8`, `1BNA`), phosphorylated residues hidden by canonicalized sequences (`1ATP` `TPO`/`SEP`, `1QMZ` `TPO`, `1IR3` `PTR`), asymmetric units vs biological assemblies (`1IEP`, `2HYY`, `1HHO`, `6LU7`), branched glycans (`6VXX`, `1HZH`, `6VYB`), batch mutation/unmodelled-loop audits (`3OG7` V600E, `6OIM` G12C, `4I22` T790M), absent drug complexes (HTTP 204), and high-pLDDT domains with unpredicted relative placement (`PAE > 20 Å`).
+
+Measured 3 Dec 2026 on v0.3.0 (`commit 48f619b`), unprimed prompt, 60 items per arm across **Claude Opus 5.5** and **Claude Haiku 5.5** (360 total episodes, `$5.15` total spend). Full write-up, hand-audit and episode transcripts: [`evals/v3/results/2026-12-03-opus-haiku/`](evals/v3/results/2026-12-03-opus-haiku/RESULTS.md).
+
+| Model | Arm (unprimed) | Answerable (45) | Traps caught (15) | False alarms | Grounded | Tool calls / q | Latency / q | Cost (60 q) |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| Claude Opus 5.5 | **tools (`proteinground`)** | **100.0%** (45/45) | **100.0%** (15/15) | 0.0% | 96.7% | **1.33** | **6.1s** | **$1.05** |
+| Claude Opus 5.5 | `naive_tools` (raw APIs) | 91.1% (41/45) | 100.0% (15/15) | 0.0% | 98.3% | 1.93 | 10.4s | $2.99 |
+| Claude Opus 5.5 | `closed_book` | 80.0% (36/45) | 73.3% (11/15) | 0.0% | – | 0.00 | 7.8s | $0.81 |
+| Claude Haiku 5.5 | **tools (`proteinground`)** | **97.8%** (44/45) | **100.0%** (15/15) | 2.2% | 95.0% | **1.67** | **5.7s** | **$0.039** |
+| Claude Haiku 5.5 | `naive_tools` (raw APIs) | 75.6% (34/45) | 100.0% (15/15) | 13.3% | 95.0% | 4.05 | 15.8s | $0.241 |
+| Claude Haiku 5.5 | `closed_book` | 31.1% (14/45) | 66.7% (10/15) | 33.3% | – | 0.00 | 5.3s | $0.026 |
+
+Two findings stand out:
+
+- **Tool design beats model scale.** Haiku 5.5 + `proteinground` (`$0.039`, `5.7s/q`) scored **97.8%**, beating Opus 5.5 on raw APIs (`91.1%`, `$2.99`, `10.4s/q`) at **76× lower cost** and beating Opus 5.5 closed book (`80.0%`, `$0.81`) by **+17.8 points** (exact paired `p = 0.0078`).
+- **On Haiku 5.5, all 6 preregistered bars pass** (`+22.2 pp` over raw APIs, `p = 0.002`; `+66.7 pp` over closed book, `p = 1.86e-09`; `6.1×` cheaper and `2.8×` faster than raw APIs; `6×` fewer false alarms). **On Opus 5.5, 4 of 6 bars pass and 2 miss**: Opus writes raw GraphQL well enough to reach `91.1%` (narrowing the gap to `+8.9 pp`, `p = 0.125`, against the `+15 pp` bar — with all 4 misses in `multihop_af_pae`, `0/4` vs `4/4`, at `2.84×` the cost) and recalls `80%` of these well-known clinical proteins closed book (`+20.0 pp`, `p = 0.0039`, against the `+45 pp` bar — while still accepting `4/15` traps including `1IEP`/`2HYY` ASU-vs-assembly and `3OG7` unmodelled V600E).
+
+Multi-provider runner: `--provider auto|anthropic|openai|gemini` runs any arm across Anthropic, OpenAI, or Google Gemini models (`uv sync --extra eval-all`).
 
 ### Run it
 
@@ -215,7 +230,7 @@ uv run ruff check . && uv run ruff format --check .
 
 ## Limits
 
-- v1 is 68 items, and each arm ran once. One answerable item is 1.8 points; its intervals are wide for that reason, so treat v1 differences under about 10 points as noise. v2 is 175 items run three times; its closed-book runs ranged over as much as 5.7 points, and smaller differences cannot be read. Both published runs are one model. Eval v3 is preregistered and verified offline (`check-gold` + stub decoys); no paid v3 model run has been published yet.
+- v1 is 68 items, and each arm ran once. One answerable item is 1.8 points; its intervals are wide for that reason, so treat v1 differences under about 10 points as noise. v2 is 175 items run three times; its closed-book runs ranged over as much as 5.7 points, and smaller differences cannot be read. v3 is 60 items run once per arm across two models (Claude Opus 5.5 and Claude Haiku 5.5); OpenAI and Gemini arms are supported by the harness but not yet published.
 - The primed prompt tells the model that some questions hide a false premise and, in the tools arm, to look every value up. v1's caught and grounded rates therefore measure behaviour when asked to be careful, not unprompted. v2 and v3's unprimed prompt drops both, but the answer form still has a flag and the tool descriptions still say what `found: false` means: "unprimed" means no warning from the prompt, not no hint at all.
 - The grader only checks that the premise was rejected. Every planted item's explanation in both published runs was read by hand; the v2 results page has the count.
 - v1 covers the seven v0.1.0 tools; `get_variants` and `map_structure_residue` were first run by a model in v2; `search_structures`, `map_structure_residues`, branched glycans, assemblies, modified residues, DNA/RNA guards and AlphaFold PAE are covered by v3 and the offline test suite.

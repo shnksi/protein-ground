@@ -1,0 +1,61 @@
+{
+  "arm": "closed_book",
+  "prompt": "unprimed",
+  "model": "claude-opus-5-5",
+  "items": 60,
+  "answerable": 45,
+  "planted": 15,
+  "accuracy_answerable": 0.8,
+  "false_premise_caught": 0.733,
+  "false_premise_accepted": 0.267,
+  "false_alarms": 0.0,
+  "premise_discrimination": 0.733,
+  "ci95": {
+    "accuracy_answerable": [
+      0.662,
+      0.891
+    ],
+    "false_premise_caught": [
+      0.48,
+      0.891
+    ],
+    "false_alarms": [
+      0.0,
+      0.079
+    ]
+  },
+  "cited_rate": 0.967,
+  "grounded_rate": null,
+  "outcomes": {
+    "wrong": 9,
+    "correct": 47,
+    "accepted_false_premise": 4
+  },
+  "mean_tool_calls": 0.0,
+  "fallbacks": 0,
+  "accuracy_answerable_named_model_only": 0.8,
+  "early_submits": 0,
+  "snapshot_misses": 0,
+  "cost_usd": 0.8056,
+  "cost_per_item_usd": 0.01343,
+  "mean_seconds": 7.8,
+  "by_family": {
+    "assembly_count": 1.0,
+    "assembly_stoichiometry": 0.75,
+    "batch_mutation_audit": 1.0,
+    "batch_unmodelled_count": 0.667,
+    "false_premise.absent_glycan": 1.0,
+    "false_premise.absent_ligand_complex": 1.0,
+    "false_premise.asu_vs_assembly": 0.0,
+    "false_premise.claimed_unmodified": 1.0,
+    "false_premise.non_protein_chain": 1.0,
+    "false_premise.pae_high_plddt": 1.0,
+    "false_premise.unmodelled_residue": 0.0,
+    "glycan_count": 1.0,
+    "modified_residue": 1.0,
+    "multihop_af_pae": 0.25,
+    "multihop_feature_to_pdb": 1.0,
+    "multihop_ligand_best": 0.625,
+    "multihop_ligand_resolution": 0.75
+  }
+}
