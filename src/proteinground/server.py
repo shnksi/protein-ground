@@ -1,14 +1,16 @@
 """MCP server (stdio) exposing the proteinground tools.
 
-Run it with `proteinground-mcp`. Set PROTEINGROUND_CACHE_DIR to keep a replayable copy
-of every response, and PROTEINGROUND_MODE=offline to serve only from that copy.
+Run it with `proteinground` or `proteinground-mcp`. Set PROTEINGROUND_CACHE_DIR to keep
+a replayable copy of every response, and PROTEINGROUND_MODE=offline to serve only from
+that copy.
 """
 
 from __future__ import annotations
 
 import functools
-from collections.abc import Callable
-from typing import Annotated, ParamSpec, TypeVar
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
+from typing import Annotated, Literal, ParamSpec, TypeVar
 
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
@@ -19,6 +21,7 @@ from proteinground import alphafold, pdb, uniprot
 from proteinground.fetch import Fetcher, InvalidInputError, OfflineMissError, UpstreamError
 from proteinground.models import (
     AlphaFoldSummary,
+    BatchResidueMapping,
     Cited,
     FeatureList,
     ProteinHit,
@@ -27,6 +30,7 @@ from proteinground.models import (
     SequenceWindow,
     StructureEntry,
     StructureRefList,
+    StructureSearchResult,
     VariantList,
 )
 from proteinground.tools import TOOLS
@@ -38,7 +42,9 @@ INSTRUCTIONS = (
     "about does not exist in that database: report that instead of inferring a value. A "
     "tool error means the lookup failed, which is not the same as not existing. Structure "
     "files often number residues differently from UniProtKB: map with map_structure_residue "
-    "before equating the two."
+    "or map_structure_residues before equating the two, and check assemblies (not just "
+    "asymmetric-unit chains) for oligomeric state and PAE (not just pLDDT) for relative "
+    "domain orientation."
 )
 
 P = ParamSpec("P")
@@ -71,8 +77,20 @@ def _reported(fn: Callable[P, R]) -> Callable[P, R]:
 
 
 def build_server(fetcher: Fetcher | None = None) -> MCPServer:
+    owns_fetcher = fetcher is None
     f = fetcher or Fetcher.from_env()
-    mcp = MCPServer("proteinground", instructions=INSTRUCTIONS, version=__version__)
+
+    @asynccontextmanager
+    async def lifespan(_server: MCPServer) -> AsyncIterator[None]:
+        try:
+            yield
+        finally:
+            if owns_fetcher:
+                f.close()
+
+    mcp = MCPServer(
+        "proteinground", instructions=INSTRUCTIONS, version=__version__, lifespan=lifespan
+    )
     read_only = ToolAnnotations(read_only_hint=True, open_world_hint=True, idempotent_hint=True)
 
     def describe(name: str) -> str:
@@ -131,6 +149,37 @@ def build_server(fetcher: Fetcher | None = None) -> MCPServer:
     ) -> Cited[StructureRefList]:
         return uniprot.list_structures(f, accession, method, limit)
 
+    @mcp.tool(description=describe("search_structures"), annotations=read_only)
+    @_reported
+    def search_structures(
+        query: Annotated[str | None, _field("search_structures", "query")] = None,
+        uniprot_accession: Annotated[
+            str | None, _field("search_structures", "uniprot_accession")
+        ] = None,
+        ligand_id: Annotated[str | None, _field("search_structures", "ligand_id")] = None,
+        method: Annotated[str | None, _field("search_structures", "method")] = None,
+        max_resolution: Annotated[
+            float | None, _field("search_structures", "max_resolution")
+        ] = None,
+        taxon_id: Annotated[int | None, _field("search_structures", "taxon_id")] = None,
+        sort_by: Annotated[
+            Literal["resolution", "relevance", "release_date"] | None,
+            _field("search_structures", "sort_by"),
+        ] = None,
+        limit: Annotated[int, _field("search_structures", "limit")] = 10,
+    ) -> Cited[StructureSearchResult]:
+        return pdb.search_structures(
+            f,
+            query,
+            uniprot_accession,
+            ligand_id,
+            method,
+            max_resolution,
+            taxon_id,
+            sort_by,
+            limit,
+        )
+
     @mcp.tool(description=describe("get_structure"), annotations=read_only)
     @_reported
     def get_structure(
@@ -166,6 +215,36 @@ def build_server(fetcher: Fetcher | None = None) -> MCPServer:
             uniprot_accession,
         )
 
+    @mcp.tool(description=describe("map_structure_residues"), annotations=read_only)
+    @_reported
+    def map_structure_residues(
+        pdb_id: Annotated[str, _field("map_structure_residues", "pdb_id")],
+        chain: Annotated[str, _field("map_structure_residues", "chain")],
+        author_residues: Annotated[
+            list[str] | None, _field("map_structure_residues", "author_residues")
+        ] = None,
+        uniprot_positions: Annotated[
+            list[int] | None, _field("map_structure_residues", "uniprot_positions")
+        ] = None,
+        uniprot_start: Annotated[
+            int | None, _field("map_structure_residues", "uniprot_start")
+        ] = None,
+        uniprot_end: Annotated[int | None, _field("map_structure_residues", "uniprot_end")] = None,
+        uniprot_accession: Annotated[
+            str | None, _field("map_structure_residues", "uniprot_accession")
+        ] = None,
+    ) -> Cited[BatchResidueMapping]:
+        return pdb.map_structure_residues(
+            f,
+            pdb_id,
+            chain,
+            author_residues,
+            uniprot_positions,
+            uniprot_start,
+            uniprot_end,
+            uniprot_accession,
+        )
+
     @mcp.tool(description=describe("get_alphafold_summary"), annotations=read_only)
     @_reported
     def get_alphafold_summary(
@@ -173,8 +252,12 @@ def build_server(fetcher: Fetcher | None = None) -> MCPServer:
         start: Annotated[int | None, _field("get_alphafold_summary", "start")] = None,
         end: Annotated[int | None, _field("get_alphafold_summary", "end")] = None,
         model_id: Annotated[str | None, _field("get_alphafold_summary", "model_id")] = None,
+        pair_start: Annotated[int | None, _field("get_alphafold_summary", "pair_start")] = None,
+        pair_end: Annotated[int | None, _field("get_alphafold_summary", "pair_end")] = None,
     ) -> Cited[AlphaFoldSummary]:
-        return alphafold.get_alphafold_summary(f, accession, start, end, model_id)
+        return alphafold.get_alphafold_summary(
+            f, accession, start, end, model_id, pair_start, pair_end
+        )
 
     return mcp
 

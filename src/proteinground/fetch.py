@@ -27,11 +27,12 @@ from proteinground.version import __version__
 USER_AGENT = f"proteinground/{__version__} (+https://github.com/shnksi/protein-ground)"
 KEEP_HEADERS = ("x-uniprot-release", "x-uniprot-release-date", "x-total-results")
 # Statuses that are an answer rather than a transport failure: returned without a retry.
-TERMINAL_STATUSES = frozenset({200, 400, 404, 410})
-# Of those, the ones that describe the record. They are cached, so "this does not exist"
-# replays offline too. A 400 describes our request (a renamed field, a malformed query),
-# never the record, so it is neither cached nor read as "not found".
-CACHED_STATUSES = frozenset({200, 404, 410})
+TERMINAL_STATUSES = frozenset({200, 204, 400, 404, 410})
+# Of those, the ones that describe the record (or an empty search reply: RCSB Search returns
+# HTTP 204 for zero matches). They are cached, so "this does not exist" replays offline too.
+# A 400 describes our request (a renamed field, a malformed query), never the record, so it is
+# neither cached nor read as "not found".
+CACHED_STATUSES = frozenset({200, 204, 404, 410})
 RETRY_STATUSES = frozenset({429, 500, 502, 503, 504})
 
 
@@ -146,13 +147,32 @@ class Fetcher:
         self.ttl_days = ttl_days
         self.negative_ttl_days = negative_ttl_days
         self._track_urls = track_urls
+        self._owns_client = client is None
         self._client = client or httpx.Client(
             timeout=httpx.Timeout(30.0, connect=10.0),
             headers={"User-Agent": USER_AGENT, "Accept": "application/json"},
             follow_redirects=True,
         )
+        self._lock = threading.Lock()
         self.urls_seen: list[str] = []
         self.misses: list[str] = []
+
+    def close(self) -> None:
+        if self._owns_client:
+            self._client.close()
+
+    def __enter__(self) -> Fetcher:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
+
+    def has_cached(self, url: str) -> bool:
+        """True when an unexpired cached copy of url is on disk (no network, no tracking)."""
+        if self.cache_dir is None or self.mode is Mode.LIVE:
+            return False
+        cached = self._read(url)
+        return cached is not None and not self._expired(cached)
 
     @classmethod
     def from_env(cls) -> Fetcher:
@@ -169,16 +189,19 @@ class Fetcher:
 
     def get_json(self, url: str) -> Response:
         if self._track_urls:
-            self.urls_seen.append(url)
+            with self._lock:
+                self.urls_seen.append(url)
         if self.cache_dir is not None and self.mode is not Mode.LIVE:
             cached = self._read(url)
             if cached is not None and not self._expired(cached):
                 return cached
         if self.mode is Mode.OFFLINE:
-            self.misses.append(url)
+            with self._lock:
+                self.misses.append(url)
             raise OfflineMissError(f"not in the frozen snapshot: {url}")
         if self.mode is Mode.REPLAY:
-            self.misses.append(url)
+            with self._lock:
+                self.misses.append(url)
             return self._fetch(url)
         response = self._fetch(url)
         # A GraphQL error arrives as HTTP 200; like a 400 it describes the request.
@@ -280,6 +303,8 @@ def _retry_after_seconds(header: str | None) -> float | None:
 
 
 def _parse_body(raw: httpx.Response) -> Any:
+    if raw.status_code == 204 or not raw.content:
+        return None
     if raw.status_code != 200:
         try:  # keep the database's own explanation of a 400 or 404 when it gives one
             return raw.json()

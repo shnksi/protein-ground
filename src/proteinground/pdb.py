@@ -1,15 +1,17 @@
-"""RCSB PDB client: entry metadata, entities, ligands and residue numbering.
+"""RCSB PDB client: entry metadata, entities, assemblies, glycans, search and residue numbering.
 
 The entry itself comes from the REST Data API, where a 404 is an honest "no such released
-entry". Its entities come from one GraphQL request instead of one REST call per entity,
-and residue mapping reads one chain the same way.
+entry". Its entities, branched glycans and biological assemblies come from one GraphQL
+request instead of one REST call per entity, residue mapping reads one chain the same way,
+and live structure search queries the RCSB Search API v2 followed by one batch GraphQL call.
 """
 
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlencode
 
 from proteinground import uniprot
@@ -17,6 +19,7 @@ from proteinground.fetch import (
     Fetcher,
     InvalidInputError,
     MalformedRecordError,
+    Mode,
     OfflineMissError,
     RejectedRequestError,
     Response,
@@ -24,22 +27,35 @@ from proteinground.fetch import (
     raise_if_rejected,
 )
 from proteinground.models import (
+    Assembly,
+    BatchResidueMapping,
+    BranchedEntity,
     ChainCoverage,
     Cited,
     Ligand,
+    MappedResidue,
     PolymerEntity,
     ResidueMapping,
     Source,
     StructureEntry,
+    StructureSearchHit,
+    StructureSearchResult,
 )
 
 BASE = "https://data.rcsb.org/rest/v1/core"
 HOLDINGS = "https://data.rcsb.org/rest/v1/holdings/status"
 GRAPHQL = "https://data.rcsb.org/graphql"
+SEARCH = "https://search.rcsb.org/rcsbsearch/v2/query"
 PDB_ID_RE = re.compile(r"^[1-9][A-Z0-9]{3}$")
+EXTENDED_PDB_ID_RE = re.compile(r"^PDB_([A-Z0-9]{8})$")
 _ASYM_RE = re.compile(r"^[A-Za-z0-9]{1,8}$")
+_COMP_ID_RE = re.compile(r"^[A-Z0-9]{1,5}$")
+_AUTHOR_RES_RE = re.compile(r"^(-?\d+)([A-Za-z]?)$")
+_MONOMER_RE = re.compile(r"\(([^()]+)\)|([A-Za-z])")
 MAX_POLYMERS = 100
 MAX_LIGANDS = 40
+MAX_BRANCHED = 40
+MAX_BATCH = 50
 # Common crystallisation additives vs metal ions that may be catalytic/structural cofactors.
 # Both stay in the ligand list, flagged so an agent does not mistake glycerol for a drug
 # or blindly dismiss a catalytic zinc or magnesium ion.
@@ -48,8 +64,22 @@ ADDITIVES = frozenset(
     {"HOH", "SO4", "PO4", "GOL", "EDO", "CL", "NA", "K", "ACT", "PEG",
      "DMS", "FMT", "IOD", "BR", "NO3", "MPD", "TRS", "EPE", "MES"}
 )  # fmt: skip
-# The query text is part of the cache key: editing it means re-recording the snapshot.
-_ENTITIES_QUERY = (
+# Standard DNA monomer component IDs in mmCIF (parenthesised in pdbx_seq_one_letter_code,
+# not chemical modifications).
+_STANDARD_DNA = frozenset({"DA", "DC", "DG", "DT", "DI"})
+# Map canonical structure methods (from uniprot.resolve_structure_method) to RCSB exptl.method.
+_RCSB_METHODS: dict[str, list[str]] = {
+    "X-ray": ["X-RAY DIFFRACTION"],
+    "EM": ["ELECTRON MICROSCOPY", "ELECTRON CRYSTALLOGRAPHY"],
+    "NMR": ["SOLUTION NMR", "SOLID-STATE NMR"],
+    "Neutron": ["NEUTRON DIFFRACTION"],
+    "Fiber": ["FIBER DIFFRACTION"],
+}
+SortBy = Literal["resolution", "relevance", "release_date"]
+
+# The query text is part of the cache key. The legacy v0.2 queries are retained only so
+# frozen v1/v2 eval snapshots replay offline without mutating historical snapshots.
+_LEGACY_ENTITIES_QUERY = (
     '{entry(entry_id:"%s"){rcsb_id '
     "polymer_entities{"
     "rcsb_polymer_entity_container_identifiers{entity_id uniprot_ids} "
@@ -62,7 +92,28 @@ _ENTITIES_QUERY = (
     "rcsb_nonpolymer_entity_container_identifiers{entity_id auth_asym_ids} "
     "pdbx_entity_nonpoly{comp_id name}}}}"
 )
-_CHAIN_QUERY = (
+_ENTITIES_QUERY = (
+    '{entry(entry_id:"%s"){rcsb_id '
+    "polymer_entities{"
+    "rcsb_polymer_entity_container_identifiers{entity_id uniprot_ids} "
+    "rcsb_polymer_entity{pdbx_description pdbx_mutation} "
+    "entity_poly{rcsb_entity_polymer_type rcsb_sample_sequence_length} "
+    "rcsb_entity_source_organism{ncbi_scientific_name ncbi_taxonomy_id} "
+    "polymer_entity_instances{"
+    "rcsb_polymer_entity_instance_container_identifiers{asym_id auth_asym_id}}} "
+    "nonpolymer_entities{"
+    "rcsb_nonpolymer_entity_container_identifiers{entity_id auth_asym_ids} "
+    "pdbx_entity_nonpoly{comp_id name}} "
+    "branched_entities{"
+    "rcsb_branched_entity_container_identifiers{entity_id auth_asym_ids} "
+    "pdbx_entity_branch{type} "
+    "rcsb_branched_entity{pdbx_description}} "
+    "assemblies{"
+    "rcsb_assembly_container_identifiers{assembly_id} "
+    "pdbx_struct_assembly{oligomeric_details oligomeric_count details} "
+    "rcsb_struct_symmetry{kind oligomeric_state stoichiometry symbol}}}}"
+)
+_LEGACY_CHAIN_QUERY = (
     '{polymer_entity_instance(entry_id:"%s",asym_id:"%s"){'
     "rcsb_polymer_entity_instance_container_identifiers{"
     "asym_id auth_asym_id entity_id auth_to_entity_poly_seq_mapping} "
@@ -74,6 +125,40 @@ _CHAIN_QUERY = (
     "rcsb_polymer_entity_align{reference_database_name reference_database_accession "
     "aligned_regions{entity_beg_seq_id ref_beg_seq_id length}}}}}"
 )
+_CHAIN_QUERY = (
+    '{polymer_entity_instance(entry_id:"%s",asym_id:"%s"){'
+    "rcsb_polymer_entity_instance_container_identifiers{"
+    "asym_id auth_asym_id entity_id auth_to_entity_poly_seq_mapping} "
+    "rcsb_polymer_instance_feature{type feature_positions{beg_seq_id end_seq_id}} "
+    "polymer_entity{"
+    "rcsb_polymer_entity{pdbx_description pdbx_mutation} "
+    "entity_poly{rcsb_entity_polymer_type pdbx_seq_one_letter_code pdbx_seq_one_letter_code_can} "
+    "rcsb_entity_source_organism{ncbi_scientific_name} "
+    "rcsb_polymer_entity_align{reference_database_name reference_database_accession "
+    "aligned_regions{entity_beg_seq_id ref_beg_seq_id length}}}}}"
+)
+_BATCH_ENTRIES_QUERY = (
+    "{entries(entry_ids:%s){rcsb_id "
+    "struct{title} "
+    "exptl{method} "
+    "rcsb_entry_info{resolution_combined} "
+    "rcsb_accession_info{initial_release_date} "
+    "nonpolymer_entities{pdbx_entity_nonpoly{comp_id}}}}"
+)
+
+
+def normalise_pdb_id(raw_id: str) -> str | None:
+    """Validate and canonicalise a 4-character PDB ID or an extended wwPDB ID (pdb_0000xxxx)."""
+    cleaned = raw_id.strip().upper()
+    if PDB_ID_RE.match(cleaned):
+        return cleaned
+    ext = EXTENDED_PDB_ID_RE.match(cleaned)
+    if ext:
+        suffix = ext.group(1)
+        if suffix.startswith("0000") and PDB_ID_RE.match(suffix[4:]):
+            return suffix[4:]
+        return f"pdb_{suffix.lower()}"
+    return None
 
 
 def entry_url(pdb_id: str) -> str:
@@ -98,8 +183,26 @@ def entities_url(pdb_id: str) -> str:
     return f"{GRAPHQL}?{urlencode({'query': _ENTITIES_QUERY % pdb_id})}"
 
 
+def _legacy_entities_url(pdb_id: str) -> str:
+    return f"{GRAPHQL}?{urlencode({'query': _LEGACY_ENTITIES_QUERY % pdb_id})}"
+
+
 def chain_url(pdb_id: str, asym_id: str) -> str:
     return f"{GRAPHQL}?{urlencode({'query': _CHAIN_QUERY % (pdb_id, asym_id)})}"
+
+
+def _legacy_chain_url(pdb_id: str, asym_id: str) -> str:
+    return f"{GRAPHQL}?{urlencode({'query': _LEGACY_CHAIN_QUERY % (pdb_id, asym_id)})}"
+
+
+def batch_entries_url(pdb_ids: list[str]) -> str:
+    ids_literal = json.dumps(pdb_ids, separators=(",", ":"))
+    return f"{GRAPHQL}?{urlencode({'query': _BATCH_ENTRIES_QUERY % ids_literal})}"
+
+
+def search_url(payload: dict[str, Any]) -> str:
+    encoded = json.dumps(payload, separators=(",", ":"))
+    return f"{SEARCH}?{urlencode({'json': encoded})}"
 
 
 def source(pdb_id: str, response: Response) -> Source:
@@ -135,6 +238,19 @@ def _graphql(fetcher: Fetcher, url: str, what: str) -> dict[str, Any]:
     if not isinstance(data, dict):
         raise MalformedRecordError(f"{what}: the GraphQL reply carried no data")
     return data
+
+
+def _graphql_with_legacy(
+    fetcher: Fetcher, primary_url: str, legacy_url: str, what: str
+) -> dict[str, Any]:
+    """Use the rich v0.3 GraphQL query; in offline/replay, fall back to a cached v0.2 snapshot."""
+    if (
+        fetcher.mode in (Mode.OFFLINE, Mode.REPLAY)
+        and not fetcher.has_cached(primary_url)
+        and fetcher.has_cached(legacy_url)
+    ):
+        return _graphql(fetcher, legacy_url, what)
+    return _graphql(fetcher, primary_url, what)
 
 
 def _missing(fetcher: Fetcher, pdb_id: str, response: Response) -> Cited[Any]:
@@ -177,9 +293,16 @@ def _missing(fetcher: Fetcher, pdb_id: str, response: Response) -> Cited[Any]:
 
 def _load_entry(fetcher: Fetcher, raw_id: str) -> tuple[str, Response | None, Cited[Any]]:
     """Check the ID and fetch the entry. The response is None when there is no entry."""
-    pdb_id = raw_id.strip().upper()
-    if not PDB_ID_RE.match(pdb_id):
-        return pdb_id, None, Cited(found=False, note=f"'{raw_id}' is not a four-character PDB ID")
+    pdb_id = normalise_pdb_id(raw_id)
+    if pdb_id is None:
+        return (
+            raw_id.strip().upper(),
+            None,
+            Cited(
+                found=False,
+                note=f"'{raw_id}' is not a four-character PDB ID (or extended pdb_0000xxxx ID)",
+            ),
+        )
     response = fetcher.get_json(entry_url(pdb_id))
     raise_if_rejected(response, f"RCSB PDB {pdb_id}")
     if response.status in (404, 410):
@@ -190,7 +313,9 @@ def _load_entry(fetcher: Fetcher, raw_id: str) -> tuple[str, Response | None, Ci
 
 
 def _entities(fetcher: Fetcher, pdb_id: str) -> dict[str, Any]:
-    entry = _graphql(fetcher, entities_url(pdb_id), f"RCSB PDB {pdb_id}").get("entry")
+    entry = _graphql_with_legacy(
+        fetcher, entities_url(pdb_id), _legacy_entities_url(pdb_id), f"RCSB PDB {pdb_id}"
+    ).get("entry")
     if not isinstance(entry, dict):
         raise MalformedRecordError(
             f"RCSB PDB {pdb_id}: the entry exists but its entity records did not load"
@@ -259,6 +384,56 @@ def _ligands(entry: dict[str, Any]) -> list[Ligand]:
     return [ligand for _, ligand in ligands]
 
 
+def _branched(entry: dict[str, Any]) -> list[BranchedEntity]:
+    branched: list[BranchedEntity] = []
+    for raw in entry.get("branched_entities") or []:
+        ids = raw.get("rcsb_branched_entity_container_identifiers") or {}
+        branch = raw.get("pdbx_entity_branch") or {}
+        desc = (raw.get("rcsb_branched_entity") or {}).get("pdbx_description")
+        chains = sorted((str(c) for c in ids.get("auth_asym_ids") or []), key=_id_key)
+        branched.append(
+            BranchedEntity(
+                entity_id=str(ids.get("entity_id", "")),
+                branch_type=branch.get("type"),
+                description=desc,
+                chains=chains,
+            )
+        )
+    branched.sort(key=lambda b: _id_key(b.entity_id))
+    return branched
+
+
+def _assemblies(entry: dict[str, Any]) -> list[Assembly]:
+    assemblies: list[Assembly] = []
+    for raw in entry.get("assemblies") or []:
+        ids = raw.get("rcsb_assembly_container_identifiers") or {}
+        info = raw.get("pdbx_struct_assembly") or {}
+        syms = [s for s in (raw.get("rcsb_struct_symmetry") or []) if isinstance(s, dict)]
+        chosen = next((s for s in syms if s.get("kind") == "Global Symmetry"), None) or (
+            syms[0] if syms else {}
+        )
+        raw_count = info.get("oligomeric_count")
+        count = (
+            int(raw_count)
+            if isinstance(raw_count, int) and not isinstance(raw_count, bool)
+            else None
+        )
+        oligomeric_state = chosen.get("oligomeric_state") or info.get("oligomeric_details")
+        stoich = [str(s) for s in chosen.get("stoichiometry") or [] if s]
+        assemblies.append(
+            Assembly(
+                assembly_id=str(ids.get("assembly_id", "")),
+                oligomeric_state=str(oligomeric_state) if oligomeric_state else None,
+                stoichiometry=stoich,
+                symmetry=str(chosen["symbol"]) if chosen.get("symbol") else None,
+                oligomeric_count=count,
+                details=str(info["details"]) if info.get("details") else None,
+            )
+        )
+    assemblies.sort(key=lambda a: _id_key(a.assembly_id))
+    return assemblies
+
+
 def _refine_float(body: dict[str, Any], key: str) -> float | None:
     refine = body.get("refine") or []
     if not refine or not isinstance(refine[0], dict):
@@ -278,7 +453,10 @@ def get_structure(fetcher: Fetcher, raw_id: str) -> Cited[StructureEntry]:
     resolutions = info.get("resolution_combined") or []
     entities = _entities(fetcher, pdb_id)
     polymers, ligands = _polymers(entities), _ligands(entities)
-    truncated = len(polymers) > MAX_POLYMERS or len(ligands) > MAX_LIGANDS
+    branched, assemblies = _branched(entities), _assemblies(entities)
+    truncated = (
+        len(polymers) > MAX_POLYMERS or len(ligands) > MAX_LIGANDS or len(branched) > MAX_BRANCHED
+    )
     entry = StructureEntry(
         pdb_id=pdb_id,
         title=body.get("struct", {}).get("title"),
@@ -290,17 +468,253 @@ def get_structure(fetcher: Fetcher, raw_id: str) -> Cited[StructureEntry]:
         release_date=_date(body.get("rcsb_accession_info", {}).get("initial_release_date")),
         polymer_entities=polymers[:MAX_POLYMERS],
         ligands=ligands[:MAX_LIGANDS],
+        branched_entities=branched[:MAX_BRANCHED],
+        assemblies=assemblies,
         truncated=truncated,
     )
-    note = (
-        f"showing the first {MAX_POLYMERS} polymer entities and {MAX_LIGANDS} ligands"
-        if truncated
-        else None
+    notes: list[str] = []
+    if truncated:
+        notes.append(
+            f"showing the first {MAX_POLYMERS} polymer entities, {MAX_LIGANDS} ligands "
+            f"and {MAX_BRANCHED} branched entities"
+        )
+    asu_chains = sum(len(p.chains) for p in polymers)
+    if (
+        assemblies
+        and assemblies[0].oligomeric_count is not None
+        and asu_chains > 0
+        and assemblies[0].oligomeric_count != asu_chains
+    ):
+        asm = assemblies[0]
+        state = asm.oligomeric_state or f"{asm.oligomeric_count}-mer"
+        notes.append(
+            f"biological assembly {asm.assembly_id} is {state} "
+            f"({asm.oligomeric_count} polymer chain(s)), whereas the asymmetric unit "
+            f"contains {asu_chains} polymer chain(s)"
+        )
+    return Cited[StructureEntry](
+        found=True, data=entry, note="; ".join(notes) or None, sources=result.sources
     )
-    return Cited[StructureEntry](found=True, data=entry, note=note, sources=result.sources)
+
+
+# Live RCSB PDB Search API v2 + batch GraphQL metadata hydration.
+
+
+def _search_node_text(attribute: str, operator: str, value: Any) -> dict[str, Any]:
+    return {
+        "type": "terminal",
+        "service": "text",
+        "parameters": {"attribute": attribute, "operator": operator, "value": value},
+    }
+
+
+def search_structures(
+    fetcher: Fetcher,
+    query: str | None = None,
+    uniprot_accession: str | None = None,
+    ligand_id: str | None = None,
+    method: str | None = None,
+    max_resolution: float | None = None,
+    taxon_id: int | None = None,
+    sort_by: SortBy | None = None,
+    limit: int = 10,
+) -> Cited[StructureSearchResult]:
+    """Search RCSB PDB live (updated weekly) by accession, ligand, method, resolution or text."""
+    nodes: list[dict[str, Any]] = []
+    has_structured_filter = False
+    if query is not None and query.strip():
+        nodes.append(
+            {"type": "terminal", "service": "full_text", "parameters": {"value": query.strip()}}
+        )
+    if uniprot_accession is not None and uniprot_accession.strip():
+        acc = uniprot.normalise_accession(uniprot_accession)
+        if not uniprot.ACCESSION_RE.match(acc):
+            return Cited[StructureSearchResult](
+                found=False, note=uniprot.not_an_accession(uniprot_accession)
+            )
+        nodes.append(
+            _search_node_text(
+                "rcsb_polymer_entity_container_identifiers."
+                "reference_sequence_identifiers.database_accession",
+                "exact_match",
+                acc,
+            )
+        )
+        has_structured_filter = True
+    if ligand_id is not None and ligand_id.strip():
+        comp = ligand_id.strip().upper()
+        if not _COMP_ID_RE.match(comp):
+            raise InvalidInputError(
+                f"'{ligand_id}' is not a valid PDB chemical component ID (1-5 letters/digits)"
+            )
+        nodes.append(
+            _search_node_text(
+                "rcsb_nonpolymer_entity_container_identifiers.nonpolymer_comp_id",
+                "exact_match",
+                comp,
+            )
+        )
+        has_structured_filter = True
+    if method is not None and method.strip():
+        canonical = uniprot.resolve_structure_method(method)
+        rcsb_methods = _RCSB_METHODS.get(canonical or "")
+        if rcsb_methods is None:
+            supported = ", ".join(_RCSB_METHODS)
+            return Cited[StructureSearchResult](
+                found=False,
+                note=(
+                    f"'{method}' is not a recognised RCSB method filter (supported: {supported}), "
+                    "so this says nothing about whether structures exist"
+                ),
+            )
+        nodes.append(_search_node_text("exptl.method", "in", rcsb_methods))
+        has_structured_filter = True
+    if max_resolution is not None:
+        if max_resolution <= 0:
+            raise InvalidInputError("max_resolution must be positive (in Angstroms)")
+        nodes.append(
+            _search_node_text(
+                "rcsb_entry_info.resolution_combined", "less_or_equal", float(max_resolution)
+            )
+        )
+        has_structured_filter = True
+    if taxon_id is not None:
+        if taxon_id <= 0:
+            raise InvalidInputError("taxon_id must be a positive NCBI taxonomy ID")
+        nodes.append(
+            _search_node_text(
+                "rcsb_entity_source_organism.taxonomy_lineage.id", "exact_match", str(taxon_id)
+            )
+        )
+        has_structured_filter = True
+    if not nodes:
+        raise InvalidInputError(
+            "give at least one filter: query, uniprot_accession, ligand_id, method, "
+            "max_resolution or taxon_id"
+        )
+
+    limit = max(1, min(limit, 25))
+    chosen_sort: SortBy = sort_by or ("resolution" if has_structured_filter else "relevance")
+    request_options: dict[str, Any] = {"paginate": {"start": 0, "rows": limit}}
+    if chosen_sort == "resolution":
+        request_options["sort"] = [
+            {"sort_by": "rcsb_entry_info.resolution_combined", "direction": "asc"}
+        ]
+    elif chosen_sort == "release_date":
+        request_options["sort"] = [
+            {"sort_by": "rcsb_accession_info.initial_release_date", "direction": "desc"}
+        ]
+
+    payload: dict[str, Any] = {
+        "query": nodes[0]
+        if len(nodes) == 1
+        else {
+            "type": "group",
+            "logical_operator": "and",
+            "nodes": nodes,
+        },
+        "return_type": "entry",
+        "request_options": request_options,
+    }
+    response = fetcher.get_json(search_url(payload))
+    raise_if_rejected(response, "RCSB PDB search")
+    if response.status == 204 or not response.body:
+        return Cited[StructureSearchResult](
+            found=False,
+            note="RCSB PDB matched no structures for those filters",
+            sources=[
+                Source(
+                    database="RCSB PDB",
+                    record_id="search",
+                    url="https://www.rcsb.org/search",
+                    retrieved_at=response.retrieved_at,
+                )
+            ],
+        )
+    if response.status != 200 or not isinstance(response.body, dict):
+        raise MalformedRecordError(f"RCSB PDB search returned HTTP {response.status}")
+    raw_hits = response.body.get("result_set") or []
+    pdb_ids = [str(row.get("identifier", "")).upper() for row in raw_hits if row.get("identifier")]
+    total = int(response.body.get("total_count") or len(pdb_ids))
+    if not pdb_ids:
+        return Cited[StructureSearchResult](
+            found=False,
+            note="RCSB PDB matched no structures for those filters",
+            sources=[
+                Source(
+                    database="RCSB PDB",
+                    record_id="search",
+                    url="https://www.rcsb.org/search",
+                    retrieved_at=response.retrieved_at,
+                )
+            ],
+        )
+
+    batch_data = _graphql(fetcher, batch_entries_url(pdb_ids), "RCSB PDB search summary")
+    by_id: dict[str, dict[str, Any]] = {}
+    for item in batch_data.get("entries") or []:
+        if isinstance(item, dict) and item.get("rcsb_id"):
+            by_id[str(item["rcsb_id"]).upper()] = item
+
+    hits: list[StructureSearchHit] = []
+    sources: list[Source] = []
+    for pid in pdb_ids:
+        item = by_id.get(pid, {})
+        resolutions = (item.get("rcsb_entry_info") or {}).get("resolution_combined") or []
+        raw_ligs: list[str] = []
+        for np in item.get("nonpolymer_entities") or []:
+            lig_comp = (np.get("pdbx_entity_nonpoly") or {}).get("comp_id")
+            if lig_comp and str(lig_comp) not in ADDITIVES and str(lig_comp) not in raw_ligs:
+                raw_ligs.append(str(lig_comp))
+        hits.append(
+            StructureSearchHit(
+                pdb_id=pid,
+                title=(item.get("struct") or {}).get("title"),
+                methods=[
+                    str(e.get("method"))
+                    for e in (item.get("exptl") or [])
+                    if isinstance(e, dict) and e.get("method")
+                ],
+                resolution_angstrom=float(resolutions[0]) if resolutions else None,
+                release_date=_date(
+                    (item.get("rcsb_accession_info") or {}).get("initial_release_date")
+                ),
+                ligands=raw_ligs,
+            )
+        )
+        sources.append(source(pid, response))
+    return Cited[StructureSearchResult](
+        found=True,
+        data=StructureSearchResult(total=total, returned=len(hits), structures=hits),
+        sources=sources,
+    )
 
 
 # Residue numbering: author numbers in a chain <-> positions on the UniProtKB sequence.
+
+
+def parse_seq_monomers(raw_sequence: str) -> list[tuple[str, bool]]:
+    """Parse mmCIF pdbx_seq_one_letter_code into (code, is_parenthesised) per position.
+
+    Standard protein/RNA residues appear as single letters (e.g. 'T', 'G'); modified
+    residues and DNA nucleotides appear in parentheses (e.g. '(TPO)', '(MSE)', '(DG)').
+    """
+    cleaned = re.sub(r"\s+", "", raw_sequence)
+    out: list[tuple[str, bool]] = []
+    for paren, single in _MONOMER_RE.findall(cleaned):
+        if paren:
+            out.append((paren.upper(), True))
+        else:
+            out.append((single.upper(), False))
+    return out
+
+
+def _is_protein(polymer_type: str | None) -> bool:
+    """True for protein/polypeptide chains, or legacy snapshots lacking polymer_type."""
+    if polymer_type is None:
+        return True
+    lower = polymer_type.lower()
+    return "protein" in lower or "polypeptide" in lower
 
 
 @dataclass(frozen=True)
@@ -330,9 +744,11 @@ class _Chain:
     organism: str | None
     mutation: str | None
     numbering: list[str]  # author residue number of each construct position
-    sequence: str  # one letter per construct position
+    sequence: str  # one canonical letter per construct position
     segments: list[_Segment]
     unobserved: list[tuple[int, int]] | None  # construct ranges with no coordinates
+    polymer_type: str | None = None
+    monomers: list[tuple[str, bool]] | None = None  # exact mmCIF monomers, if loaded
 
     def observed(self, seq_id: int) -> bool | None:
         if self.unobserved is None:
@@ -426,16 +842,24 @@ def _load_chain(fetcher: Fetcher, pdb_id: str, author_id: str, asym_id: str) -> 
     if not _ASYM_RE.match(asym_id):
         raise MalformedRecordError(f"RCSB PDB {pdb_id}: unexpected chain ID '{asym_id}'")
     what = f"RCSB PDB {pdb_id} chain {author_id}"
-    instance = _graphql(fetcher, chain_url(pdb_id, asym_id), what).get("polymer_entity_instance")
+    instance = _graphql_with_legacy(
+        fetcher, chain_url(pdb_id, asym_id), _legacy_chain_url(pdb_id, asym_id), what
+    ).get("polymer_entity_instance")
     if not isinstance(instance, dict):
         raise MalformedRecordError(f"{what}: the chain record did not load")
     ids = instance.get("rcsb_polymer_entity_instance_container_identifiers") or {}
     entity = instance.get("polymer_entity") or {}
+    poly = entity.get("entity_poly") or {}
     numbering = [str(n) for n in ids.get("auth_to_entity_poly_seq_mapping") or []]
-    raw_sequence = (entity.get("entity_poly") or {}).get("pdbx_seq_one_letter_code_can") or ""
-    sequence = re.sub(r"\s+", "", str(raw_sequence))
+    raw_can = poly.get("pdbx_seq_one_letter_code_can") or ""
+    sequence = re.sub(r"\s+", "", str(raw_can))
     if not numbering or len(numbering) != len(sequence):
         raise MalformedRecordError(f"{what}: residue numbering is unavailable")
+    raw_exact = poly.get("pdbx_seq_one_letter_code")
+    parsed_monomers = parse_seq_monomers(str(raw_exact)) if raw_exact else None
+    if parsed_monomers is not None and len(parsed_monomers) != len(numbering):
+        parsed_monomers = None
+    raw_polymer_type = poly.get("rcsb_entity_polymer_type")
     described = entity.get("rcsb_polymer_entity") or {}
     organisms = entity.get("rcsb_entity_source_organism") or [{}]
     return _Chain(
@@ -449,6 +873,8 @@ def _load_chain(fetcher: Fetcher, pdb_id: str, author_id: str, asym_id: str) -> 
         sequence=sequence,
         segments=_segments(entity),
         unobserved=_unobserved(instance),
+        polymer_type=str(raw_polymer_type) if raw_polymer_type else None,
+        monomers=parsed_monomers,
     )
 
 
@@ -495,36 +921,80 @@ def _locate(
     return found, hits[0]
 
 
+def _residue_identity(chain: _Chain, seq_id: int) -> tuple[str, str, str | None, list[str]]:
+    """Return (one_letter, three_letter_or_comp_id, modified_comp_id, notes) for seq_id."""
+    letter = chain.sequence[seq_id - 1]
+    notes: list[str] = []
+    monomer = chain.monomers[seq_id - 1] if chain.monomers is not None else (letter, False)
+    monomer_code, is_paren = monomer
+    if not _is_protein(chain.polymer_type):
+        three_letter = monomer_code
+        modified = monomer_code if (is_paren and monomer_code not in _STANDARD_DNA) else None
+        article = (
+            "an"
+            if (chain.polymer_type or "").upper().startswith(("A", "E", "I", "O", "R"))
+            else "a"
+        )
+        notes.append(
+            f"chain {chain.author_id} is {article} {chain.polymer_type} polymer, not a protein "
+            f"(monomer {three_letter})"
+        )
+        return letter, three_letter, modified, notes
+    if is_paren:
+        notes.append(
+            f"chemically modified or non-standard residue {monomer_code} in the structure "
+            f"(canonical parent {letter})"
+        )
+        return letter, monomer_code, monomer_code, notes
+    return letter, uniprot.THREE_LETTER.get(letter, "Xaa"), None, notes
+
+
 def _uniprot_residue(
-    fetcher: Fetcher, accession: str, position: int
+    fetcher: Fetcher,
+    accession: str,
+    position: int,
+    cache: dict[str, tuple[uniprot.LoadedSequence | None, str | None]] | None = None,
 ) -> tuple[str | None, list[Source], str | None]:
     """The canonical residue at a position, its source, and a note if it could not be read."""
-    try:
-        loaded, _ = uniprot.load_sequence(fetcher, accession)
-    except (UpstreamError, OfflineMissError) as exc:
-        return None, [], f"the UniProtKB residue could not be checked ({type(exc).__name__})"
+    if cache is not None and accession in cache:
+        loaded, err = cache[accession]
+    else:
+        err = None
+        loaded = None
+        try:
+            loaded, _ = uniprot.load_sequence(fetcher, accession)
+        except (UpstreamError, OfflineMissError) as exc:
+            err = f"the UniProtKB residue could not be checked ({type(exc).__name__})"
+        if cache is not None:
+            cache[accession] = (loaded, err)
+    if err is not None:
+        return None, [], err
     if loaded is None or position > len(loaded.sequence):
         return None, [], f"UniProtKB {accession} has no residue {position} to compare with"
     return loaded.sequence[position - 1], loaded.sources, None
 
 
-def _mapping(
-    fetcher: Fetcher, pdb_id: str, chain: _Chain, seq_id: int, segment: _Segment | None
-) -> tuple[ResidueMapping, list[Source], list[str]]:
-    letter = chain.sequence[seq_id - 1]
+def _mapped_item(
+    fetcher: Fetcher,
+    chain: _Chain,
+    seq_id: int,
+    segment: _Segment | None,
+    seq_cache: dict[str, tuple[uniprot.LoadedSequence | None, str | None]] | None = None,
+) -> tuple[MappedResidue, list[Source], list[str]]:
+    letter, three_letter, modified, notes = _residue_identity(chain, seq_id)
     author_residue = chain.numbering[seq_id - 1]
-    notes: list[str] = []
     sources: list[Source] = []
     accession = position = uniprot_letter = None
     if segment is None:
-        notes.append(
-            f"residue {author_residue} is part of the construct but is not aligned to "
-            "UniProtKB (an expression tag, linker or unmapped segment)"
-        )
+        if _is_protein(chain.polymer_type):
+            notes.append(
+                f"residue {author_residue} is part of the construct but is not aligned to "
+                "UniProtKB (an expression tag, linker or unmapped segment)"
+            )
     else:
         accession, position = segment.accession, segment.uniprot_position(seq_id)
         assert position is not None
-        uniprot_letter, sources, problem = _uniprot_residue(fetcher, accession, position)
+        uniprot_letter, sources, problem = _uniprot_residue(fetcher, accession, position, seq_cache)
         if problem:
             notes.append(problem)
     matches = None if uniprot_letter is None else uniprot_letter == letter
@@ -540,22 +1010,44 @@ def _mapping(
             "this residue is in the crystallised or imaged construct but was not modelled: "
             "it has no coordinates"
         )
+    item = MappedResidue(
+        author_residue=author_residue,
+        label_seq_id=seq_id,
+        structure_residue=letter,
+        structure_residue_three_letter=three_letter,
+        modified_residue=modified,
+        observed=observed,
+        uniprot_accession=accession,
+        uniprot_position=position,
+        uniprot_residue=uniprot_letter,
+        matches_uniprot=matches,
+        note="; ".join(notes) or None,
+    )
+    return item, sources, notes
+
+
+def _mapping(
+    fetcher: Fetcher, pdb_id: str, chain: _Chain, seq_id: int, segment: _Segment | None
+) -> tuple[ResidueMapping, list[Source], list[str]]:
+    item, sources, notes = _mapped_item(fetcher, chain, seq_id, segment)
     mapping = ResidueMapping(
         pdb_id=pdb_id,
         chain=chain.author_id,
         label_asym_id=chain.asym_id,
         entity_id=chain.entity_id,
         entity_description=chain.description,
+        polymer_type=chain.polymer_type,
         organism=chain.organism,
-        author_residue=author_residue,
-        label_seq_id=seq_id,
-        structure_residue=letter,
-        structure_residue_three_letter=uniprot.THREE_LETTER.get(letter, "Xaa"),
-        observed=observed,
-        uniprot_accession=accession,
-        uniprot_position=position,
-        uniprot_residue=uniprot_letter,
-        matches_uniprot=matches,
+        author_residue=item.author_residue,
+        label_seq_id=item.label_seq_id,
+        structure_residue=item.structure_residue,
+        structure_residue_three_letter=item.structure_residue_three_letter,
+        modified_residue=item.modified_residue,
+        observed=item.observed,
+        uniprot_accession=item.uniprot_accession,
+        uniprot_position=item.uniprot_position,
+        uniprot_residue=item.uniprot_residue,
+        matches_uniprot=item.matches_uniprot,
         coverage=chain.coverage(),
     )
     return mapping, sources, notes
@@ -614,3 +1106,168 @@ def map_structure_residue(
             sources=[*result.sources, *extra_sources],
         )
     return Cited[ResidueMapping](found=False, note="; ".join(misses), sources=result.sources)
+
+
+def _normalise_author_res(raw: str) -> str:
+    cleaned = raw.strip()
+    match = _AUTHOR_RES_RE.match(cleaned)
+    if not match:
+        raise InvalidInputError(
+            f"'{raw}' is not an author residue number (expected e.g. '195' or '60A')"
+        )
+    return f"{int(match.group(1))}{match.group(2).upper()}"
+
+
+def map_structure_residues(
+    fetcher: Fetcher,
+    raw_id: str,
+    chain: str,
+    author_residues: list[str] | None = None,
+    uniprot_positions: list[int] | None = None,
+    uniprot_start: int | None = None,
+    uniprot_end: int | None = None,
+    uniprot_accession: str | None = None,
+) -> Cited[BatchResidueMapping]:
+    """Map up to 50 residues at once between a PDB chain and UniProtKB.
+
+    Provide exactly one of:
+    - author_residues (e.g. ["60", "60A", "195"])
+    - uniprot_positions (e.g. [12, 13, 61])
+    - uniprot_start (with optional uniprot_end) for a contiguous UniProt range
+    """
+    has_range = uniprot_start is not None or uniprot_end is not None
+    modes = sum(x is not None for x in (author_residues, uniprot_positions)) + int(has_range)
+    if modes != 1:
+        raise InvalidInputError(
+            "give exactly one of author_residues, uniprot_positions, or uniprot_start/uniprot_end"
+        )
+    if uniprot_end is not None and uniprot_start is None:
+        raise InvalidInputError("uniprot_end needs uniprot_start")
+
+    author_targets: list[str] | None = None
+    uniprot_targets: list[int] | None = None
+    if author_residues is not None:
+        if not author_residues or len(author_residues) > MAX_BATCH:
+            raise InvalidInputError(f"author_residues must hold 1 to {MAX_BATCH} items")
+        author_targets = [_normalise_author_res(r) for r in author_residues]
+    elif uniprot_positions is not None:
+        if not uniprot_positions or len(uniprot_positions) > MAX_BATCH:
+            raise InvalidInputError(f"uniprot_positions must hold 1 to {MAX_BATCH} items")
+        if any(p < 1 for p in uniprot_positions):
+            raise InvalidInputError("uniprot_positions must be >= 1")
+        uniprot_targets = list(uniprot_positions)
+    else:
+        assert uniprot_start is not None
+        last = uniprot_start if uniprot_end is None else uniprot_end
+        if uniprot_start < 1 or last < uniprot_start:
+            raise InvalidInputError(
+                f"invalid UniProt range: uniprot_start={uniprot_start}, uniprot_end={last}"
+            )
+        if last - uniprot_start + 1 > MAX_BATCH:
+            raise InvalidInputError(f"range exceeds the {MAX_BATCH}-residue batch limit")
+        uniprot_targets = list(range(uniprot_start, last + 1))
+
+    wanted_chain = chain.strip()
+    if not _ASYM_RE.match(wanted_chain):
+        raise InvalidInputError(f"'{chain}' is not a chain ID")
+    pdb_id, response, result = _load_entry(fetcher, raw_id)
+    if response is None:
+        return Cited[BatchResidueMapping](found=False, note=result.note, sources=result.sources)
+    pairs = _chain_instances(_entities(fetcher, pdb_id))
+    candidates = _pick_chains(pairs, wanted_chain)
+    if not candidates:
+        known = ", ".join(sorted({p[0] for p in pairs}, key=_id_key)[:40]) or "none"
+        return Cited[BatchResidueMapping](
+            found=False,
+            note=f"PDB entry {pdb_id} has no polymer chain '{wanted_chain}'; chains: {known}",
+            sources=result.sources,
+        )
+
+    best_loaded: _Chain | None = None
+    best_found: list[tuple[int, _Segment | None]] = []
+    best_missing: list[str] = []
+    for author_id, asym_id in candidates:
+        loaded = _load_chain(fetcher, pdb_id, author_id, asym_id)
+        found_items: list[tuple[int, _Segment | None]] = []
+        missing_items: list[str] = []
+        if author_targets is not None:
+            for target in author_targets:
+                loc = _locate(loaded, pdb_id, target, None, uniprot_accession)
+                if isinstance(loc, str):
+                    missing_items.append(target)
+                else:
+                    found_items.append(loc)
+        else:
+            assert uniprot_targets is not None
+            for pos in uniprot_targets:
+                loc = _locate(loaded, pdb_id, None, pos, uniprot_accession)
+                if isinstance(loc, str):
+                    missing_items.append(str(pos))
+                else:
+                    found_items.append(loc)
+        if best_loaded is None or len(found_items) > len(best_found):
+            best_loaded, best_found, best_missing = loaded, found_items, missing_items
+        if not missing_items:
+            break
+
+    assert best_loaded is not None
+    seq_cache: dict[str, tuple[uniprot.LoadedSequence | None, str | None]] = {}
+    mappings: list[MappedResidue] = []
+    seen_source_ids: set[tuple[str, str]] = {(s.database, s.record_id) for s in result.sources}
+    all_sources = list(result.sources)
+    for seq_id, segment in best_found:
+        item, extra_sources, _ = _mapped_item(fetcher, best_loaded, seq_id, segment, seq_cache)
+        mappings.append(item)
+        for src in extra_sources:
+            key = (src.database, src.record_id)
+            if key not in seen_source_ids:
+                seen_source_ids.add(key)
+                all_sources.append(src)
+
+    notes: list[str] = []
+    if best_loaded.author_id != wanted_chain:
+        notes.append(f"'{wanted_chain}' matched author chain {best_loaded.author_id}")
+    if not _is_protein(best_loaded.polymer_type):
+        notes.append(
+            f"chain {best_loaded.author_id} is a {best_loaded.polymer_type} polymer, not a protein"
+        )
+    if not mappings:
+        notes.append(
+            f"none of the requested residues were found on chain {best_loaded.author_id} of "
+            f"{pdb_id}; {best_loaded.describe()}"
+        )
+    else:
+        if best_missing:
+            notes.append(
+                f"{len(best_missing)} requested position(s) not in chain: "
+                + ", ".join(best_missing[:10])
+                + ("..." if len(best_missing) > 10 else "")
+            )
+        modified = [m.author_residue for m in mappings if m.modified_residue]
+        if modified:
+            notes.append(f"modified residues: {', '.join(modified)}")
+        mismatches = [m.author_residue for m in mappings if m.matches_uniprot is False]
+        if mismatches:
+            notes.append(f"sequence differences from UniProtKB at author: {', '.join(mismatches)}")
+        unobs = [m.author_residue for m in mappings if m.observed is False]
+        if unobs:
+            notes.append(f"unmodelled (no coordinates) at author: {', '.join(unobs)}")
+
+    batch = BatchResidueMapping(
+        pdb_id=pdb_id,
+        chain=best_loaded.author_id,
+        label_asym_id=best_loaded.asym_id,
+        entity_id=best_loaded.entity_id,
+        entity_description=best_loaded.description,
+        polymer_type=best_loaded.polymer_type,
+        organism=best_loaded.organism,
+        coverage=best_loaded.coverage(),
+        mappings=mappings,
+        not_found=best_missing,
+    )
+    return Cited[BatchResidueMapping](
+        found=bool(mappings),
+        data=batch if mappings else None,
+        note="; ".join(notes) or None,
+        sources=all_sources,
+    )

@@ -1,7 +1,8 @@
-"""AlphaFold Protein Structure Database client: model confidence summaries."""
+"""AlphaFold Protein Structure Database client: pLDDT and domain-pair PAE summaries."""
 
 from __future__ import annotations
 
+import statistics
 from typing import Any
 
 from proteinground.fetch import (
@@ -12,7 +13,14 @@ from proteinground.fetch import (
     UpstreamError,
     raise_if_rejected,
 )
-from proteinground.models import AlphaFoldSummary, Cited, ConfidenceWindow, Region, Source
+from proteinground.models import (
+    AlphaFoldSummary,
+    Cited,
+    ConfidenceWindow,
+    DomainPairPAE,
+    Region,
+    Source,
+)
 from proteinground.uniprot import ACCESSION_RE, normalise_accession, not_an_accession
 
 BASE = "https://alphafold.ebi.ac.uk/api/prediction"
@@ -83,6 +91,62 @@ def confidence_window(
         min_plddt=round(min(inside), 2),
         below_70=sum(s < 70.0 for s in inside),
     )
+
+
+def _extract_pae_matrix(body: Any) -> list[list[float]] | None:
+    """Extract the NxN predicted_aligned_error matrix from an AlphaFold DB PAE JSON file."""
+    node = body[0] if isinstance(body, list) and body else body
+    if not isinstance(node, dict):
+        return None
+    matrix = node.get("predicted_aligned_error")
+    if not isinstance(matrix, list) or not matrix or not isinstance(matrix[0], list):
+        return None
+    n = len(matrix)
+    if any(not isinstance(row, list) or len(row) != n for row in matrix):
+        return None
+    return [[float(v) for v in row] for row in matrix]
+
+
+def domain_pair_pae(
+    matrix: list[list[float]],
+    residue_start: int,
+    start_a: int,
+    end_a: int,
+    start_b: int,
+    end_b: int,
+) -> tuple[DomainPairPAE | None, bool]:
+    """Symmetric inter-region PAE summary between [start_a, end_a] and [start_b, end_b].
+
+    Returns (summary_or_None, partially_covered).
+    """
+    n = len(matrix)
+    offset = residue_start - 1
+    idx_a = [r - 1 - offset for r in range(start_a, end_a + 1) if 0 <= r - 1 - offset < n]
+    idx_b = [r - 1 - offset for r in range(start_b, end_b + 1) if 0 <= r - 1 - offset < n]
+    if not idx_a or not idx_b:
+        return None, False
+    partial = len(idx_a) < (end_a - start_a + 1) or len(idx_b) < (end_b - start_b + 1)
+    same = idx_a == idx_b
+    values: list[float] = []
+    for i in idx_a:
+        row_i = matrix[i]
+        for j in idx_b:
+            values.append(row_i[j])
+            if not same:
+                values.append(matrix[j][i])
+    count = len(values)
+    summary = DomainPairPAE(
+        region_a=Region(start=start_a, end=end_a),
+        region_b=Region(start=start_b, end=end_b),
+        pairs=count,
+        mean_pae=round(sum(values) / count, 2),
+        median_pae=round(float(statistics.median(values)), 2),
+        min_pae=round(min(values), 2),
+        max_pae=round(max(values), 2),
+        fraction_under_5a=round(sum(v < 5.0 for v in values) / count, 3),
+        fraction_under_10a=round(sum(v < 10.0 for v in values) / count, 3),
+    )
+    return summary, partial
 
 
 def _fragment_overlap(model: dict[str, Any], start: int, end: int) -> tuple[int, int]:
@@ -161,8 +225,10 @@ def get_alphafold_summary(
     start: int | None = None,
     end: int | None = None,
     model_id: str | None = None,
+    pair_start: int | None = None,
+    pair_end: int | None = None,
 ) -> Cited[AlphaFoldSummary]:
-    """Model confidence for an accession; start and end add the confidence of one region."""
+    """Model confidence for an accession; optional regional pLDDT and inter-region PAE."""
     accession = normalise_accession(raw_accession)
     if not ACCESSION_RE.match(accession):
         return Cited[AlphaFoldSummary](found=False, note=not_an_accession(raw_accession))
@@ -170,11 +236,29 @@ def get_alphafold_summary(
         raise InvalidInputError("end needs a start")
     if start is not None and (start < 1 or (end is not None and end < start)):
         raise InvalidInputError(f"not a residue range: start={start}, end={end}")
+    if pair_end is not None and pair_start is None:
+        raise InvalidInputError("pair_end needs a pair_start")
+    if pair_start is not None:
+        if start is None:
+            raise InvalidInputError("pair_start needs start (to define the first region)")
+        if pair_start < 1 or (pair_end is not None and pair_end < pair_start):
+            raise InvalidInputError(
+                f"not a residue range: pair_start={pair_start}, pair_end={pair_end}"
+            )
+
+    pick_start = start
+    pick_end = end
+    if start is not None and pair_start is not None:
+        last_a = start if end is None else end
+        last_b = pair_start if pair_end is None else pair_end
+        pick_start = min(start, pair_start)
+        pick_end = max(last_a, last_b)
+
     response = fetcher.get_json(prediction_url(accession))
     raise_if_rejected(response, f"AlphaFold DB {accession}")
     models = response.body if isinstance(response.body, list) else []
     model = (
-        _pick_model(models, accession, start=start, end=end, model_id=model_id)
+        _pick_model(models, accession, start=pick_start, end=pick_end, model_id=model_id)
         if response.status == 200
         else None
     )
@@ -205,6 +289,7 @@ def get_alphafold_summary(
     cited = source(model, response)
     regions: list[Region] = []
     window: ConfidenceWindow | None = None
+    pair_pae: DomainPairPAE | None = None
     notes: list[str] = []
     numbers: list[int] = []
     scores: list[float] = []
@@ -250,6 +335,47 @@ def get_alphafold_summary(
                 )
         else:
             notes.append(f"no per-residue scores, so no confidence for {start}-{last}")
+
+    if start is not None and pair_start is not None:
+        last_a = start if end is None else end
+        last_b = pair_start if pair_end is None else pair_end
+        pae_url = model.get("paeDocUrl")
+        if not pae_url:
+            notes.append("PAE file not listed on this AlphaFold DB record; domain_pair_pae omitted")
+        else:
+            try:
+                pae_resp = fetcher.get_json(str(pae_url))
+            except (UpstreamError, OfflineMissError) as exc:
+                notes.append(
+                    f"PAE file unavailable ({type(exc).__name__}); domain_pair_pae omitted"
+                )
+            else:
+                matrix = _extract_pae_matrix(pae_resp.body) if pae_resp.status == 200 else None
+                if matrix is None:
+                    notes.append(
+                        f"PAE file unavailable or unreadable (HTTP {pae_resp.status}); "
+                        "domain_pair_pae omitted"
+                    )
+                else:
+                    base_start = residue_start or 1
+                    pair_pae, partial = domain_pair_pae(
+                        matrix, base_start, start, last_a, pair_start, last_b
+                    )
+                    if pair_pae is None:
+                        model_end = base_start + len(matrix) - 1
+                        extra = f"; other fragments: {', '.join(others)}" if others else ""
+                        notes.append(
+                            f"model {cited.record_id} ({base_start}-{model_end}) does not cover "
+                            f"both regions {start}-{last_a} and {pair_start}-{last_b} for PAE"
+                            f"{extra}"
+                        )
+                    elif partial:
+                        model_end = base_start + len(matrix) - 1
+                        notes.append(
+                            f"PAE computed over the portion of {start}-{last_a} and "
+                            f"{pair_start}-{last_b} inside fragment {base_start}-{model_end}"
+                        )
+
     values = {name: _number(model, key) for name, key in _NUMBERS.items()}
     missing = [key for name, key in _NUMBERS.items() if values[name] is None]
     if missing:
@@ -260,7 +386,7 @@ def get_alphafold_summary(
         accession=accession,
         model_version=_int(model, "latestVersion"),
         created=str(model.get("modelCreatedDate", ""))[:10] or None,
-        residue_start=_int(model, "uniprotStart", "sequenceStart"),
+        residue_start=residue_start,
         residue_end=_int(model, "uniprotEnd", "sequenceEnd"),
         mean_plddt=None if mean is None else round(mean, 2),
         fraction_very_high=values["fraction_very_high"],
@@ -269,6 +395,7 @@ def get_alphafold_summary(
         fraction_very_low=values["fraction_very_low"],
         low_confidence_regions=regions,
         window=window,
+        domain_pair_pae=pair_pae,
         other_models=others,
     )
     return Cited[AlphaFoldSummary](
