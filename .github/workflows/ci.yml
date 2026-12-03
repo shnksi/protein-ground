@@ -19,4 +19,5 @@ jobs:
       - run: uv run mypy
       - run: uv run proteinground-eval check-gold
       - run: uv run proteinground-eval check-gold --questions evals/v2/questions.jsonl --snapshot evals/v2/snapshot
+      - run: uv run proteinground-eval check-gold --questions evals/v3/questions.jsonl --snapshot evals/v3/snapshot
       - run: uv run pytest

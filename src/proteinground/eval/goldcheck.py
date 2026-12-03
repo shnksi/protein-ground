@@ -111,7 +111,47 @@ def _settles(family: str, question: Question, data: Any) -> bool:
         return record.get("matches_uniprot") is False and change == gold
     if family == "variant_lookup":
         return any(gold in v.get("changes", []) for v in record.get("variants", []))
+    if family == "multihop_ligand_best":
+        structures = record.get("structures", [])
+        return bool(structures) and structures[0].get("pdb_id") in gold
+    if family == "multihop_ligand_resolution":
+        structures = record.get("structures", [])
+        return bool(structures) and structures[0].get("resolution_angstrom") == gold
+    if family == "assembly_count":
+        assemblies = record.get("assemblies", [])
+        return bool(assemblies) and assemblies[0].get("oligomeric_count") == gold
+    if family == "assembly_stoichiometry":
+        assemblies = record.get("assemblies", [])
+        return bool(assemblies) and "".join(assemblies[0].get("stoichiometry", [])) == gold
+    if family == "modified_residue":
+        return bool(record.get("modified_residue") == gold)
+    if family == "glycan_count":
+        return len(record.get("branched_entities", [])) == int(gold)
+    if family == "multihop_feature_to_pdb":
+        return str(record.get("author_residue")) == str(gold)
+    if family == "batch_mutation_audit":
+        diffs = [
+            f"{m.get('uniprot_residue')}{m.get('uniprot_position')}{m.get('structure_residue')}"
+            for m in record.get("mappings", [])
+            if m.get("matches_uniprot") is False
+        ]
+        return diffs == [gold]
+    if family == "batch_unmodelled_count":
+        mappings = record.get("mappings", [])
+        return bool(mappings) and sum(m.get("observed") is False for m in mappings) == gold
+    if family == "multihop_af_pae":
+        pae = record.get("domain_pair_pae")
+        return isinstance(pae, dict) and bool(pae.get("mean_pae") == gold)
+    if family == "multihop_af_pae_frac":
+        pae = record.get("domain_pair_pae")
+        return isinstance(pae, dict) and bool(pae.get("fraction_under_5a") == gold)
     raise AssertionError(f"{question.id}: no gold check for family {family!r}")
+
+
+def _matches_field(actual: Any, expected: Any) -> bool:
+    if isinstance(actual, dict) and isinstance(expected, dict):
+        return all(_matches_field(actual.get(k), v) for k, v in expected.items())
+    return _contains(actual, expected)
 
 
 def _shows(output: dict[str, Any], expected: dict[str, Any]) -> bool:
@@ -129,7 +169,7 @@ def _shows(output: dict[str, Any], expected: dict[str, Any]) -> bool:
         output.get("found") is True
         and isinstance(data, dict)
         and isinstance(fields, dict)
-        and all(_contains(data.get(key), value) for key, value in fields.items())
+        and all(_matches_field(data.get(key), value) for key, value in fields.items())
     )
 
 

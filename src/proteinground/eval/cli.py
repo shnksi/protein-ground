@@ -61,9 +61,11 @@ def cmd_run(args: argparse.Namespace) -> int:
 
         client = StubMessages(policy=args.stub_policy)
     else:
-        from proteinground.eval.agent import AnthropicMessages
+        from proteinground.eval.providers import Provider, make_client
 
-        client = AnthropicMessages(fallbacks=not args.no_fallbacks)
+        client = make_client(
+            cast(Provider, args.provider), args.model, fallbacks=not args.no_fallbacks
+        )
     mode = Mode.OFFLINE if args.strict_offline else Mode.REPLAY
     arm = cast(Arm, args.arm)
     previous = load_records(args.out)
@@ -95,7 +97,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             question,
             episode.submission,
             episode.status,
-            episode.retrieved if arm == "tools" else None,
+            episode.retrieved if arm in ("tools", "naive_tools") else None,
         )
         record: dict[str, Any] = episode.to_record()
         if args.stub:
@@ -146,7 +148,13 @@ def main(argv: list[str] | None = None) -> int:
     gold.set_defaults(func=cmd_check_gold)
 
     run = sub.add_parser("run", help="run one arm over the question set")
-    run.add_argument("--arm", choices=["tools", "closed_book"], required=True)
+    run.add_argument("--arm", choices=["tools", "naive_tools", "closed_book"], required=True)
+    run.add_argument(
+        "--provider",
+        choices=["auto", "anthropic", "openai", "gemini"],
+        default="auto",
+        help="model provider; 'auto' infers from --model prefix (claude-/gpt-/gemini-)",
+    )
     run.add_argument(
         "--prompt",
         choices=["primed", "unprimed"],

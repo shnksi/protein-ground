@@ -26,10 +26,10 @@ Language models answer protein questions fluently, and often wrongly: a residue 
 ## What to use it for
 
 - **Check a mutation before you write it down.** `get_variants("P01116", 12)` returns the wild-type residue (Gly) and the curated changes at that position (G12C, G12D, G12V), so "KRAS G12C" is confirmed against the sequence, not recalled.
-- **Translate residue numbers between a structure and the sequence.** Papers, viewers and PDB files use the authors' numbering, which often differs from UniProtKB: haemoglobin beta's Glu6 is position 7, thrombin's catalytic Ser195 is position 568. `map_structure_residue` converts in either direction, handles insertion codes (`60A`), and reports when the structure carries a different residue (6OIM has Cys at KRAS position 12) or when the residue was never modelled.
-- **Verify a structure citation.** `get_structure` gives the method, resolution, the source organism and chain IDs of each polymer, and the real ligand apart from the additives. That is how "human ABL1 bound to imatinib (1IEP)" turns out to be mouse Abl.
-- **Decide whether an AlphaFold model can be trusted where you need it.** `get_alphafold_summary("P04637", start=100, end=290)` gives the confidence of that region (mean pLDDT 95.6) next to the whole model (75.1) and its disordered stretches.
-- **Pick a structure.** `list_structures` ranks the cross-referenced entries by resolution and shows which residues each one covers.
+- **Translate residue numbers between a structure and the sequence (single or batch).** Papers, viewers and PDB files use the authors' numbering, which often differs from UniProtKB: haemoglobin beta's Glu6 is position 7, thrombin's catalytic Ser195 is position 568. `map_structure_residue` and `map_structure_residues` (up to 50 residues or a UniProt range at once) convert in either direction, handle insertion codes (`60A`), surface chemically modified residues (`TPO`, `SEP`, `PTR`, `MSE`), distinguish DNA/RNA chains from proteins, and flag engineered mutations or unmodelled loops with no coordinates (like BRAF V600E in `3OG7` chain A).
+- **Verify a structure citation — including biological assembly and glycans.** `get_structure` gives the method, resolution, R-factors, each polymer's organism and UniProtKB accession, ligands separated from buffer additives and metal ions, branched oligosaccharide glycans (`branched_entities`), and biological assemblies (`assemblies`), warning when the asymmetric unit chain count differs from the biological assembly (`1IEP` has 2 chains in the ASU but is a monomer).
+- **Decide whether an AlphaFold model can be trusted locally *and* across domains.** `get_alphafold_summary("P04637", start=100, end=290, pair_start=325, pair_end=355)` returns regional pLDDT (`95.6`) alongside inter-domain Predicted Aligned Error (`mean_pae: 20.42 Å`, `0% < 5 Å`), so high per-domain pLDDT is not mistaken for confident inter-domain geometry.
+- **Find current PDB structures by target, drug ligand, method or resolution.** `search_structures` queries RCSB PDB Search API v2 directly (updated weekly, avoiding UniProtKB `xref_pdb` release lag) by `uniprot_accession`, `ligand_id` (e.g. `STI` for imatinib), `method`, `max_resolution`, `taxon_id` or text `query`; `list_structures` provides fast UniProtKB cross-reference listing.
 
 ## The tools
 
@@ -40,10 +40,12 @@ Language models answer protein questions fluently, and often wrongly: a residue 
 | `get_sequence_window` | UniProtKB | up to 50 residues, one numbered entry per position; accepts an isoform ID such as `P04637-2` |
 | `get_features` | UniProtKB | domains, signal peptides, active and binding sites, disulfides, with positions; filter by type or by residue position |
 | `get_variants` | UniProtKB | the wild-type residue and the curated natural variants and mutagenesis records at a position or short range |
-| `list_structures` | UniProtKB → PDB | cross-referenced structures, best resolution first |
-| `get_structure` | RCSB PDB | method, resolution, R-free/R-work, dates, each polymer's chain IDs, organism and UniProtKB accession, bound ligands |
-| `map_structure_residue` | RCSB PDB + UniProtKB | a residue's number in a chain ↔ its UniProtKB position, the residue in both, whether they agree, whether it was modelled |
-| `get_alphafold_summary` | AlphaFold DB | mean pLDDT, the share of residues in each confidence band, long low-confidence regions, and the confidence of a region (or specific isoform/fragment model) |
+| `list_structures` | UniProtKB → PDB | cross-referenced structures from UniProtKB, best resolution first |
+| `search_structures` | RCSB PDB | live weekly-current PDB search by UniProt accession, bound ligand ID, method, max resolution, organism or text |
+| `get_structure` | RCSB PDB | method, resolution, R-free/R-work, dates, polymers with chains/organism/UniProt, ligands, branched glycans, and biological assemblies |
+| `map_structure_residue` | RCSB PDB + UniProtKB | a residue's number in a chain ↔ its UniProtKB position, polymer type, chemical modifications (`TPO`/`SEP`/`MSE`), canonical agreement and coordinates |
+| `map_structure_residues` | RCSB PDB + UniProtKB | batch translation of up to 50 author residues, UniProt positions, or a contiguous UniProt range in one call |
+| `get_alphafold_summary` | AlphaFold DB | mean pLDDT, confidence band shares, long low-confidence regions, regional pLDDT, and inter-region PAE (`pair_start`/`pair_end`) |
 
 Design choices, each aimed at a known way agents go wrong:
 
@@ -61,7 +63,7 @@ The tool surface is defined once (`src/proteinground/tools.py`) and shared by th
 
 ## Install
 
-Run directly from PyPI with `uvx` (63 KB pure-Python wheel, Python 3.11+):
+Run directly from PyPI with `uvx` (pure-Python wheel, Python 3.11+):
 
 ```bash
 uvx proteinground               # MCP over stdio
@@ -168,11 +170,22 @@ Closed book caught more planted premises without the warning (60.0% against 48.6
 
 Nine of the ten preregistered bars passed. The one that missed is run-to-run spread: closed book under the unprimed prompt ranged over 5.7 points of answerable accuracy (42, 46 and 50 of 140) against a bar of 5. As preregistered, differences smaller than that cannot be read from these runs. The gaps between the arms are more than ten times larger.
 
+### Eval v3: multi-hop structural biology & tool-surface ablation
+
+v1 and v2 compared `proteinground` against closed-book memory on 1-hop lookups and saturated at 100% for the tools arm. Eval v3 ([`evals/v3/PREREG.md`](evals/v3/PREREG.md), frozen before any paid run) tests two harder questions:
+
+- **Does `proteinground`'s tool surface beat a thin raw-API wrapper over the exact same databases?** `--arm naive_tools` exposes raw JSON passthroughs (`uniprot_fetch`, `uniprot_search`, `rcsb_fetch_entry`, `rcsb_graphql`, `rcsb_search`, `alphafold_fetch`, `fetch_json_url`) backed by the same `Fetcher` and snapshot, isolating tool design from data access.
+- **Do the tools hold up on multi-hop workflows and structural traps?** 60 items (45 answerable, 15 planted false premises; 60/60 `check-gold` verified offline against `evals/v3/snapshot/`):
+  - **Multi-hop chains (20 items):** gene + organism → live RCSB X-ray drug-bound search (`search_structures`), UniProt active-site/PTM feature → PDB author numbering, and UniProt domain spans → AlphaFold inter-domain PAE (`get_alphafold_summary`).
+  - **Structural traps (answerable + planted twins):** DNA/RNA chains queried as proteins (`4OO8`, `1BNA`), phosphorylated residues hidden by canonicalized sequences (`1ATP` `TPO`/`SEP`, `1QMZ` `TPO`, `1IR3` `PTR`), asymmetric units that differ from biological assemblies (`1IEP`, `2HYY`, `1HHO`, `6LU7`), branched oligosaccharide glycans (`6VXX`, `1HZH`, `6VYB`), batch range audits for oncogenic mutations and unmodelled loops (`3OG7` V600E, `6OIM` G12C, `4I22` T790M), absent drug complexes (HTTP 204), and high-pLDDT domains with unpredicted relative placement (`PAE > 20 Å`).
+- **Multi-provider runner:** `--provider auto|anthropic|openai|gemini` runs any arm across Anthropic, OpenAI, or Google Gemini models (`uv sync --extra eval-all`).
+
 ### Run it
 
 ```bash
-uv sync --extra eval
+uv sync --extra eval      # or --extra eval-all for OpenAI & Gemini
 uv run proteinground-eval check-gold
+uv run proteinground-eval check-gold --questions evals/v3/questions.jsonl --snapshot evals/v3/snapshot
 uv run proteinground-eval run --arm tools --stub --out runs/dry-run      # free
 
 export ANTHROPIC_API_KEY=...
@@ -180,34 +193,40 @@ uv run proteinground-eval run --arm tools --model claude-opus-5-5 --cap-usd 12 -
 uv run proteinground-eval run --arm closed_book --model claude-opus-5-5 --cap-usd 3 --out runs/opus-closed
 uv run proteinground-eval report runs/opus-tools runs/opus-closed
 
-# eval v2: name its questions and snapshot, and pick a prompt
+# eval v2: long-tail proteins, unprimed prompt
 uv run proteinground-eval run --arm tools --prompt unprimed --questions evals/v2/questions.jsonl --snapshot evals/v2/snapshot --cap-usd 5 --max-miss-episodes 17 --out runs/v2/tools-unprimed-1
+
+# eval v3: ablate proteinground against the raw-API baseline (any provider)
+uv run proteinground-eval run --arm tools --prompt unprimed --model claude-opus-5-5 --questions evals/v3/questions.jsonl --snapshot evals/v3/snapshot --cap-usd 5 --out runs/v3/tools
+uv run proteinground-eval run --arm naive_tools --prompt unprimed --model claude-opus-5-5 --questions evals/v3/questions.jsonl --snapshot evals/v3/snapshot --cap-usd 5 --out runs/v3/naive
+uv run proteinground-eval report runs/v3/tools runs/v3/naive
 ```
 
-Runs resume where they stopped. `--ids` runs chosen items, `--no-fallbacks` measures the named model only, and `--strict-offline` fails any tool call that misses the snapshot. Rebuild the set with fresh residue positions with `uv run python evals/build_questions.py --seed 8 --refresh`.
+Runs resume where they stopped. `--ids` runs chosen items, `--provider` selects `anthropic`, `openai` or `gemini` (auto-inferred from `--model` by default), `--no-fallbacks` measures the named model only, and `--strict-offline` fails any tool call that misses the snapshot. Rebuild v1 with fresh residue positions with `uv run python evals/build_questions.py --seed 8 --refresh`.
 
 ## Development
 
 ```bash
 uv sync --extra eval
-uv run pytest            # 187 tests, offline against the snapshot
+uv run pytest            # 215 tests, offline against the v1/v2/v3 snapshots
 uv run mypy              # strict
 uv run ruff check . && uv run ruff format --check .
 ```
 
 ## Limits
 
-- v1 is 68 items, and each arm ran once. One answerable item is 1.8 points; its intervals are wide for that reason, so treat v1 differences under about 10 points as noise. v2 is 175 items run three times; its closed-book runs ranged over as much as 5.7 points, and smaller differences cannot be read. Both are one model.
-- The primed prompt tells the model that some questions hide a false premise and, in the tools arm, to look every value up. v1's caught and grounded rates therefore measure behaviour when asked to be careful, not unprompted. v2's unprimed prompt drops both, but the answer form still has a flag and the tool descriptions still say what `found: false` means: "unprimed" means no warning from the prompt, not no hint at all.
+- v1 is 68 items, and each arm ran once. One answerable item is 1.8 points; its intervals are wide for that reason, so treat v1 differences under about 10 points as noise. v2 is 175 items run three times; its closed-book runs ranged over as much as 5.7 points, and smaller differences cannot be read. Both published runs are one model. Eval v3 is preregistered and verified offline (`check-gold` + stub decoys); no paid v3 model run has been published yet.
+- The primed prompt tells the model that some questions hide a false premise and, in the tools arm, to look every value up. v1's caught and grounded rates therefore measure behaviour when asked to be careful, not unprompted. v2 and v3's unprimed prompt drops both, but the answer form still has a flag and the tool descriptions still say what `found: false` means: "unprimed" means no warning from the prompt, not no hint at all.
 - The grader only checks that the premise was rejected. Every planted item's explanation in both published runs was read by hand; the v2 results page has the count.
-- v1 covers the seven v0.1.0 tools. `get_variants` and `map_structure_residue` were first run by a model in v2.
+- v1 covers the seven v0.1.0 tools; `get_variants` and `map_structure_residue` were first run by a model in v2; `search_structures`, `map_structure_residues`, branched glycans, assemblies, modified residues, DNA/RNA guards and AlphaFold PAE are covered by v3 and the offline test suite.
 - v2's proteins are one seeded draw, even over sequence lengths and not over entries, with one stratum (peptidase S1) chosen for its insertion codes. The results describe that draw, not UniProtKB as a whole.
 - `get_variants` reads UniProtKB's curated variants, which are a subset of what ClinVar and gnomAD hold. An empty result is reported as "none annotated", never as "does not occur".
-- Residue mapping uses the alignment RCSB PDB publishes for each entity. A chain with no UniProtKB alignment (many antibodies, designed proteins) maps to nothing, and says so. Feature annotations are canonical-sequence only: an isoform ID works for sequence windows, not for features or variants.
+- Residue mapping uses the alignment RCSB PDB publishes for each entity. A chain with no UniProtKB alignment (many antibodies, designed proteins, nucleic acids) maps to nothing, and says so. Feature annotations are canonical-sequence only: an isoform ID works for sequence windows, not for features or variants.
+- `proteinground` is a read-only database-grounding layer, not a 3D coordinate/geometry engine: it does not compute atomic distances, binding-pocket contacts, H-bonds, SASA or RMSD.
 - The questions are public, so later models may have trained on them. Rebuild with a new seed before reusing the numbers.
-- Live mode drifts: new PDB entries change "best resolution", and the two unassigned PDB IDs may be assigned one day. The snapshot keeps them fixed.
-- Both sets are saturated for a tool-using agent (100% of answerable items), and v1 is mostly memorisable for closed-book Opus 5.5 (78%). They check that the tools work, that answers are grounded and, in v2, that memory is no substitute; they can't rank strong agents or tool surfaces against each other.
-- Data licences: UniProtKB and AlphaFold DB under CC BY 4.0, RCSB PDB under CC0 (see `evals/snapshot/README.md` and `evals/v2/snapshot/README.md`).
+- Live mode drifts: new PDB entries change "best resolution", and the two unassigned PDB IDs may be assigned one day. The snapshots keep them fixed.
+- v1 and v2 are saturated for a tool-using agent (100% of answerable items), and v1 is mostly memorisable for closed-book Opus 5.5 (78%). Eval v3 adds multi-hop queries, structural traps, and the `naive_tools` baseline specifically to separate tool-surface design from raw API access.
+- Data licences: UniProtKB and AlphaFold DB under CC BY 4.0, RCSB PDB under CC0 (see `evals/snapshot/README.md`, `evals/v2/snapshot/README.md` and `evals/v3/snapshot/README.md`).
 
 Sibling project for Chai-1 (`chai-lab`) pre-flight validation and output auditing: [chai-ground](https://github.com/shnksi/chai-ground).
 

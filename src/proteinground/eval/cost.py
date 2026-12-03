@@ -28,6 +28,14 @@ PRICES: dict[str, Price] = {
     "claude-haiku-5-5": Price(input=0.10, output=0.50, cache_read=0.01),
     "claude-opus-5": Price(input=5.00, output=25.00, cache_read=0.50),
     "claude-opus-4-8": Price(input=5.00, output=25.00, cache_read=0.50),
+    # Reference OpenAI and Gemini list prices (USD / 1M tokens) for spend-cap estimates.
+    "gpt-5": Price(input=1.25, output=10.00, cache_read=0.125),
+    "gpt-5-mini": Price(input=0.25, output=2.00, cache_read=0.025),
+    "gpt-4.1": Price(input=2.00, output=8.00, cache_read=0.50),
+    "o3": Price(input=2.00, output=8.00, cache_read=0.50),
+    "o4-mini": Price(input=1.10, output=4.40, cache_read=0.275),
+    "gemini-2.5-pro": Price(input=1.25, output=10.00, cache_read=0.31),
+    "gemini-2.5-flash": Price(input=0.15, output=0.60, cache_read=0.0375),
 }
 
 

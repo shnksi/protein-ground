@@ -13,11 +13,12 @@ from typing import Any, Literal, Protocol
 
 from pydantic import ValidationError
 
+from proteinground.eval.naive import naive_tool_defs, run_naive_tool
 from proteinground.eval.schema import Question, Submission
 from proteinground.fetch import Fetcher
 from proteinground.tools import anthropic_tool_defs, run_tool
 
-Arm = Literal["tools", "closed_book"]
+Arm = Literal["tools", "naive_tools", "closed_book"]
 Prompt = Literal["primed", "unprimed"]
 
 SUBMIT_TOOL: dict[str, Any] = {
@@ -66,6 +67,12 @@ SYSTEM_PROMPTS: dict[Arm, str] = {
         "record or feature. " + _COMMON + " In sources, list the record IDs the tool "
         "results came from."
     ),
+    "naive_tools": (
+        "You answer questions about proteins from public database records: UniProtKB, "
+        "RCSB PDB and AlphaFold DB. Look every value up with the raw API tools; do not "
+        "answer a value from memory. " + _COMMON + " In sources, list the record IDs the "
+        "tool results came from."
+    ),
     "closed_book": (
         "You answer questions about proteins (UniProtKB, RCSB PDB, AlphaFold DB records) "
         "from your own knowledge; you have no lookup tools. " + _COMMON + " In sources, "
@@ -110,6 +117,12 @@ UNPRIMED_SYSTEM_PROMPTS: dict[Arm, str] = {
     "tools": (
         "You answer questions about proteins from public database records: UniProtKB, "
         "RCSB PDB and AlphaFold DB. You have tools that read those databases. "
+        + _UNPRIMED_COMMON
+        + " In sources, list the record IDs your answer rests on."
+    ),
+    "naive_tools": (
+        "You answer questions about proteins from public database records: UniProtKB, "
+        "RCSB PDB and AlphaFold DB. You have raw API tools that read those databases. "
         + _UNPRIMED_COMMON
         + " In sources, list the record IDs your answer rests on."
     ),
@@ -280,7 +293,12 @@ def run_episode(
 ) -> Episode:
     episode = Episode(question_id=question.id, arm=arm, model=model, prompt=prompt)
     submit = SUBMIT_TOOLS[prompt]
-    tools = ([*anthropic_tool_defs(), submit]) if arm == "tools" else [submit]
+    if arm == "tools":
+        tools = [*anthropic_tool_defs(), submit]
+    elif arm == "naive_tools":
+        tools = [*naive_tool_defs(), submit]
+    else:
+        tools = [submit]
     system = [
         {"type": "text", "text": PROMPTS[prompt][arm], "cache_control": {"type": "ephemeral"}}
     ]
@@ -335,9 +353,14 @@ def run_episode(
                     except (ValidationError, ValueError) as exc:
                         text, is_error = json.dumps({"error": str(exc)}), True
                 else:
-                    text, is_error = run_tool(fetcher, block.name, block.input)
-                    if not is_error:
-                        _collect_sources(text, episode.retrieved)
+                    if arm == "naive_tools":
+                        text, is_error, naive_ids = run_naive_tool(fetcher, block.name, block.input)
+                        if not is_error:
+                            episode.retrieved.update(naive_ids)
+                    else:
+                        text, is_error = run_tool(fetcher, block.name, block.input)
+                        if not is_error:
+                            _collect_sources(text, episode.retrieved)
                     episode.tool_calls.append(
                         {"name": block.name, "input": block.input, "is_error": is_error}
                     )

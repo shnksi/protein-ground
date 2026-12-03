@@ -17,6 +17,7 @@ AnswerType = Literal[
     "token",
     "mutation",
     "position",
+    "stoichiometry",
 ]
 Outcome = Literal[
     "correct",

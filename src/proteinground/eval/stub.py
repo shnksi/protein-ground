@@ -96,11 +96,27 @@ class StubMessages:
                 input={"pdb_id": pdb_match.group(1)},
             )
             return StubMessage([block], "tool_use", usage, "stub")
+        if first_turn and "rcsb_fetch_entry" in tool_names and pdb_match:
+            block = StubBlock(
+                "tool_use",
+                id=f"stub_{next(_ids)}",
+                name="rcsb_fetch_entry",
+                input={"pdb_id": pdb_match.group(1)},
+            )
+            return StubMessage([block], "tool_use", usage, "stub")
         if first_turn and "get_protein" in tool_names and acc_match:
             block = StubBlock(
                 "tool_use",
                 id=f"stub_{next(_ids)}",
                 name="get_protein",
+                input={"accession": acc_match.group(1)},
+            )
+            return StubMessage([block], "tool_use", usage, "stub")
+        if first_turn and "uniprot_fetch" in tool_names and acc_match:
+            block = StubBlock(
+                "tool_use",
+                id=f"stub_{next(_ids)}",
+                name="uniprot_fetch",
                 input={"accession": acc_match.group(1)},
             )
             return StubMessage([block], "tool_use", usage, "stub")

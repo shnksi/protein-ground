@@ -23,6 +23,9 @@ _AMINO = [
     ("Y", "TYR", "TYROSINE"), ("V", "VAL", "VALINE"),
 ]  # fmt: skip
 _THREE = {three: one for one, three, _ in _AMINO}
+_MODIFIED_THREE = frozenset({"TPO", "SEP", "PTR", "MSE", "CSO", "KCX", "MLY", "PCA", "HYP"})
+_STOICH_PART = re.compile(r"[A-Za-z]\d+")
+_STOICH_CLAUSE = re.compile(r"\b(?:or|/|vs\.?)\b", re.I)
 _FULL = {full: one for one, _, full in _AMINO} | {"ASPARTIC": "D", "GLUTAMIC": "E"}
 _ONE = {one for one, _, _ in _AMINO}
 _DASH = r"(?:-|–|—|‑|−|to|through|and|\.\.)"  # hyphen, en, em, non-breaking, minus
@@ -101,7 +104,19 @@ def parse_range(text: str) -> tuple[int, int] | None:
 
 
 def parse_float(text: str, gold: float) -> float | None:
-    """The first number that is not a threshold the question mentioned ("pLDDT above 90")."""
+    """The first number that is not a threshold the question mentioned ("pLDDT above 90").
+
+    When the answer explicitly attaches an Angstrom unit (e.g. "domains 3-133 vs 402-655:
+    25.67 Å") and gold is not a fraction, prefer that unit-tagged value over domain indices.
+    """
+    if gold > 1.0:
+        ang = [
+            float(m.group(1))
+            for m in _ANGSTROM.finditer(text)
+            if not _THRESHOLD_BEFORE.search(text[: m.start()])
+        ]
+        if len(ang) == 1:
+            return ang[0]
     for match in _NUM.finditer(text):
         if _THRESHOLD_BEFORE.search(text[: match.start()]):
             continue
@@ -173,9 +188,33 @@ def positions_in(text: str) -> set[int]:
             continue
         prefix = match.group(1)
         one_letter = len(prefix) == 1 and prefix in _ONE
-        if one_letter or (len(prefix) == 3 and prefix.upper() in _THREE):
+        three_letter = len(prefix) == 3 and (
+            prefix.upper() in _THREE or prefix.upper() in _MODIFIED_THREE
+        )
+        if one_letter or three_letter:
             found.add(int(match.group(2)))
     return found
+
+
+def stoichiometries_in(text: str) -> set[str]:
+    """Extract canonical subunit stoichiometry tokens (e.g. 'A2, B2' or 'A2B2' -> {'A2B2'}).
+
+    Splits on hedging words ('or', '/') so 'A2B2 or A4' yields two candidates and fails.
+    """
+    candidates: set[str] = set()
+    for clause in _STOICH_CLAUSE.split(text):
+        # Skip PDB IDs and accessions before looking for subunit tokens like A2, B2, A2B2.
+        cleaned = _PDB_ID.sub(" ", clause)
+        tokens = re.findall(r"[A-Za-z0-9]+", cleaned)
+        parts: list[str] = []
+        for tok in tokens:
+            if ACCESSION_RE.match(tok.upper()):
+                continue
+            if re.fullmatch(r"(?:[A-Za-z]\d+)+", tok):
+                parts.extend(p.upper() for p in _STOICH_PART.findall(tok))
+        if parts:
+            candidates.add("".join(parts))
+    return candidates
 
 
 def _tokens(text: str) -> list[str]:
@@ -232,6 +271,11 @@ def check_answer(question: Question, answer: str) -> tuple[bool, str]:
         # "99 or 116" and "author residue 116 is position 99" are two candidates and fail.
         numbers = positions_in(_PARENTHESES.sub(" ", answer))
         return numbers == {int(gold)}, f"positions {sorted(numbers)}, gold {gold!r}"
+    if kind == "stoichiometry":
+        got_stoich = stoichiometries_in(answer)
+        return got_stoich == {
+            str(gold).upper()
+        }, f"stoichiometry {sorted(got_stoich)}, gold {gold!r}"
     if kind == "token":
         target = str(gold).upper()
         if ACCESSION_RE.match(target):

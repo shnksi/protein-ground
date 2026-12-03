@@ -1,0 +1,29 @@
+{
+  "built_at": "2026-12-02T23:34:14Z",
+  "questions": 60,
+  "answerable": 45,
+  "planted": 15,
+  "planted_share": 0.25,
+  "by_family": {
+    "assembly_count": 6,
+    "assembly_stoichiometry": 4,
+    "batch_mutation_audit": 3,
+    "batch_unmodelled_count": 3,
+    "false_premise.absent_glycan": 2,
+    "false_premise.absent_ligand_complex": 2,
+    "false_premise.asu_vs_assembly": 2,
+    "false_premise.claimed_unmodified": 2,
+    "false_premise.non_protein_chain": 3,
+    "false_premise.pae_high_plddt": 2,
+    "false_premise.unmodelled_residue": 2,
+    "glycan_count": 3,
+    "modified_residue": 6,
+    "multihop_af_pae": 4,
+    "multihop_feature_to_pdb": 4,
+    "multihop_ligand_best": 8,
+    "multihop_ligand_resolution": 4
+  },
+  "snapshot_files": 158,
+  "multihop_items": 20,
+  "mean_evidence_hops": 1.33
+}

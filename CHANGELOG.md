@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.3.0
+
+Fixes
+- `map_structure_residue` now checks `rcsb_entity_polymer_type` and parses exact mmCIF monomers (`pdbx_seq_one_letter_code`): DNA and RNA chains are no longer mislabelled as amino acids (e.g. DNA guanine `DG` in `4OO8` chain C is reported as `DG` with `polymer_type: "DNA"`, never `"Gly"`, and RNA `U` is never `"Sec"`).
+- Chemically modified and non-standard protein residues (e.g. phosphothreonine `TPO`, phosphoserine `SEP`, phosphotyrosine `PTR`, selenomethionine `MSE`) are surfaced via `modified_residue`, `structure_residue_three_letter` and an explicit note instead of being silently flattened to unmodified canonical residues.
+- `get_structure` now includes `branched_entities` (N-linked oligosaccharide glycans such as `NAG-(1-4)-NAG` on `6VXX`) and `assemblies` (biological assembly oligomeric state, global stoichiometry and symmetry, with a warning note when biological assembly 1 differs from the asymmetric unit, as on `1IEP`, `2HYY` and `1HHO`).
+- PDB lookups accept extended wwPDB IDs (`pdb_00004hhb` as well as `4HHB`).
+- `Fetcher` caches HTTP 204 responses (RCSB Search zero-match replies), guards mutable tracking lists with a lock for concurrent MCP tool threads, and closes server-owned `httpx.Client` pools cleanly via MCP server lifespan.
+
+New
+- `map_structure_residues`: batch-map up to 50 residues at once between a PDB chain and UniProtKB (by author residue list, UniProt position list, or contiguous UniProt range), returning chain coverage once and deduplicating UniProt fetches.
+- `search_structures`: live RCSB PDB Search API v2 (weekly current, avoiding UniProtKB `xref_pdb` release lag) with filters for `uniprot_accession`, `ligand_id`, `method`, `max_resolution`, `taxon_id` and text `query`, hydrated in one batch GraphQL call.
+- `get_alphafold_summary(pair_start=..., pair_end=...)`: computes symmetric inter-region Predicted Aligned Error (`domain_pair_pae`: mean, median, min, max, `< 5 Å` and `< 10 Å` shares) so agents do not mistake high per-domain pLDDT for confident relative domain placement.
+- Multi-provider eval runner (`--provider auto|anthropic|openai|gemini`) with optional `eval-all` dependencies and pricing rows for OpenAI and Gemini models.
+- Raw-API baseline arm (`--arm naive_tools`) over the exact same public endpoints and offline snapshot, so evals can ablate `proteinground`'s tool abstractions against thin JSON passthroughs.
+- Eval v3 (`evals/v3/`): 60 multi-hop structural-biology and claim-auditing questions (45 answerable, 15 planted false premises) covering live ligand co-crystal search, ASU-vs-biological-assembly mismatches, modified residues (`TPO`/`SEP`/`PTR`), branched glycans, DNA/RNA chain traps, batch pocket/mutation/unmodelled audits, and AlphaFold inter-domain PAE, with preregistration (`evals/v3/PREREG.md`), frozen snapshot (`evals/v3/snapshot/`), `stoichiometry` grader, and 60/60 `check-gold` verification. The v1 and v2 snapshots and published results remain untouched.
+
 ## 0.2.1
 
 Fixes
